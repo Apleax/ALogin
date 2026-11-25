@@ -46,21 +46,15 @@ public class ServerRegistry {
     }
 
     /**
-     * 握手成功：登记服务器并置为在线
+     * 握手成功：登记服务器并置为在线，指标从空开始
      */
     public void markOnline(String serverId, Map<String, Object> hello) {
-        ServerState previous = stateCache.getIfPresent(serverId);
-        ServerState state = new ServerState(serverId,
+        stateCache.put(serverId, new ServerState(serverId,
                 text(hello.get("platform")),
                 text(hello.get("name")),
                 text(hello.get("mcVersion")),
                 true, System.currentTimeMillis(),
-                previous == null ? 0 : previous.onlinePlayers(),
-                previous == null ? null : previous.maxPlayers(),
-                previous == null ? null : previous.tps(),
-                previous == null ? null : previous.mspt(),
-                previous == null ? null : previous.avgPing());
-        stateCache.put(serverId, state);
+                null, null, null, null, null));
     }
 
     /**
@@ -69,8 +63,9 @@ public class ServerRegistry {
     public void applyMetrics(String serverId, Map<String, Object> metrics) {
         ServerState previous = stateCache.getIfPresent(serverId);
         if (previous == null) return;
-        int onlinePlayers = number(metrics, "online", previous.onlinePlayers()).intValue();
-        // 三个可空指标必须显式装箱：三元表达式里 double 与 Double 混用会自动拆箱，缺值时 NPE
+        // 可空指标必须显式装箱：三元表达式里 double 与 Double 混用会自动拆箱，缺值时 NPE
+        Integer onlinePlayers = metrics.containsKey("online")
+                ? Integer.valueOf(number(metrics, "online", 0).intValue()) : previous.onlinePlayers();
         Integer maxPlayers = metrics.containsKey("max")
                 ? Integer.valueOf(number(metrics, "max", 0).intValue()) : previous.maxPlayers();
         Double tps = metrics.containsKey("tps")
@@ -79,19 +74,20 @@ public class ServerRegistry {
                 ? Double.valueOf(number(metrics, "mspt", 0).doubleValue()) : previous.mspt();
         Long avgPing = metrics.containsKey("avgPing")
                 ? Long.valueOf(number(metrics, "avgPing", 0).longValue()) : previous.avgPing();
-        stateCache.put(serverId, previous.with(true, System.currentTimeMillis(),
+        stateCache.put(serverId, new ServerState(previous.serverId(), previous.platform(),
+                previous.name(), previous.mcVersion(), true, System.currentTimeMillis(),
                 onlinePlayers, maxPlayers, tps, mspt, avgPing));
     }
 
     /**
-     * 断开连接：置为离线，保留最后一次上报内容
+     * 断开连接：置为离线并清空指标，只保留身份与最后一次上报时间
      */
     public void markOffline(String serverId) {
         ServerState previous = stateCache.getIfPresent(serverId);
         if (previous == null || !previous.online()) return;
-        stateCache.put(serverId, previous.with(false, System.currentTimeMillis(),
-                previous.onlinePlayers(), previous.maxPlayers(),
-                previous.tps(), previous.mspt(), previous.avgPing()));
+        stateCache.put(serverId, new ServerState(previous.serverId(), previous.platform(),
+                previous.name(), previous.mcVersion(), false, previous.lastSeen(),
+                null, null, null, null, null));
     }
 
     /**

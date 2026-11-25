@@ -10,6 +10,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -46,7 +47,7 @@ class ServerRegistryTest {
         assertEquals("paper", state.platform());
         assertEquals("Leaf", state.name());
         assertEquals("1.21.11", state.mcVersion());
-        assertEquals(5, state.onlinePlayers());
+        assertEquals(5, state.onlinePlayers().intValue());
         assertEquals(20, state.maxPlayers().intValue());
         assertEquals(19.5, state.tps(), 1e-9);
         assertEquals(12.3, state.mspt(), 1e-9);
@@ -54,17 +55,37 @@ class ServerRegistryTest {
     }
 
     @Test
-    void offlineKeepsLastMetrics() {
+    void helloStartsWithEmptyMetrics() {
         ServerRegistry registry = registry();
         registry.markOnline("survival", Map.of("platform", "paper"));
-        registry.applyMetrics("survival", Map.of("online", 3, "max", 10));
-        registry.markOffline("survival");
 
         ServerState state = registry.list().getFirst();
 
+        assertTrue(state.online());
+        assertNull(state.onlinePlayers());
+        assertNull(state.maxPlayers());
+        assertNull(state.tps());
+    }
+
+    @Test
+    void offlineClearsMetrics() {
+        ServerRegistry registry = registry();
+        registry.markOnline("survival", Map.of("platform", "paper"));
+        registry.applyMetrics("survival", Map.of(
+                "online", 3, "max", 10, "tps", 20.0, "mspt", 5.0, "avgPing", 30));
+        long lastReport = registry.list().getFirst().lastSeen();
+
+        registry.markOffline("survival");
+
+        ServerState state = registry.list().getFirst();
         assertFalse(state.online());
-        assertEquals(3, state.onlinePlayers());
-        assertEquals(10, state.maxPlayers().intValue());
+        assertEquals(lastReport, state.lastSeen());
+        assertEquals("paper", state.platform());
+        assertNull(state.onlinePlayers());
+        assertNull(state.maxPlayers());
+        assertNull(state.tps());
+        assertNull(state.mspt());
+        assertNull(state.avgPing());
     }
 
     @Test
