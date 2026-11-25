@@ -1,0 +1,8 @@
+{
+  "id": "alogin-agent",
+  "name": "ALoginAgent",
+  "version": "${project.version}",
+  "description": "ALogin 服务器数据上报代理",
+  "authors": ["Apleax"],
+  "main": "xyz.apleax.agent.velocity.VelocityAgent"
+}

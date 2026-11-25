@@ -1,6 +1,7 @@
 package xyz.apleax.ALogin.Config;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -13,6 +14,7 @@ import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
+import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
@@ -113,6 +115,16 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                             .eq(UserConfigPO::getAccount, account));
                     return userConfig == null ? UserConfigPO.defaults(account) : userConfig;
                 });
+    }
+
+    // 服务器代理状态缓存：键为 server-id，值由 Agent 上报更新，不需要加载器
+    @Managed(name = "ServerStateCache", index = -100)
+    public Cache<@NotNull String, ServerState> ServerStateCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(64)
+                .recordStats()
+                .build();
     }
 
     // 默认头像缓存：key = 配置的来源（Avatar.default-source）。加载失败返回 null，

@@ -26,6 +26,7 @@
         <module>entity</module>
         <module>geyser-extension</module>
         <module>viaproxy-plugin</module>
+        <module>server-agent</module>
     </modules>
 
     <!-- 依赖版本 -->

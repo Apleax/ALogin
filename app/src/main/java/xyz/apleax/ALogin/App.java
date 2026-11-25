@@ -23,6 +23,9 @@ public class App {
      */
     static void main(String[] args) {
         Solon.start(App.class, args, app -> {
+            // 服务器代理走 WebSocket, 与 HTTP 共用端口
+            app.enableWebSocket(true);
+
             Security.addProvider(new BouncyCastleProvider());
 
             String appName = Solon.cfg().appName();
