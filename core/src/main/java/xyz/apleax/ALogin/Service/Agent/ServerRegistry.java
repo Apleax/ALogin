@@ -13,6 +13,7 @@ import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * 服务器代理状态：鉴权、在线判定与指标更新
@@ -23,23 +24,24 @@ import java.util.Map;
 @Managed
 public class ServerRegistry {
     private final Cache<@NotNull String, ServerState> stateCache;
-    private final Map<String, String> tokens;
+    private final Function<String, String> tokenLookup;
 
     public ServerRegistry(@Inject("ServerStateCache") Cache<@NotNull String, ServerState> stateCache) {
-        this(stateCache, loadTokens());
+        this(stateCache, serverId -> Solon.cfg().get("agent.servers." + serverId));
     }
 
-    ServerRegistry(Cache<@NotNull String, ServerState> stateCache, Map<String, String> tokens) {
+    ServerRegistry(Cache<@NotNull String, ServerState> stateCache, Function<String, String> tokenLookup) {
         this.stateCache = stateCache;
-        this.tokens = tokens;
+        this.tokenLookup = tokenLookup;
     }
 
     /**
      * 校验服务器上报凭证
      */
     public boolean authorize(String serverId, String token) {
-        if (serverId == null || token == null) return false;
-        String expected = tokens.get(serverId);
+        // serverId 直接拼进配置路径，带点的 id 会越界读到别的配置项
+        if (serverId == null || token == null || serverId.isBlank() || serverId.contains(".")) return false;
+        String expected = tokenLookup.apply(serverId);
         if (expected == null) return false;
         return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
                 token.getBytes(StandardCharsets.UTF_8));
@@ -97,11 +99,6 @@ public class ServerRegistry {
         return stateCache.asMap().values().stream()
                 .sorted(Comparator.comparing(ServerState::serverId))
                 .toList();
-    }
-
-    private static Map<String, String> loadTokens() {
-        Map<String, String> tokens = Solon.cfg().getMap("agent.servers");
-        return tokens == null ? Map.of() : Map.copyOf(tokens);
     }
 
     private static String text(Object value) {

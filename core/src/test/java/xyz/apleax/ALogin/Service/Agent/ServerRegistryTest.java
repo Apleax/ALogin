@@ -20,7 +20,7 @@ class ServerRegistryTest {
 
     private static ServerRegistry registry() {
         Cache<String, ServerState> cache = Caffeine.newBuilder().build();
-        return new ServerRegistry(cache, Map.of("survival", "token-1"));
+        return new ServerRegistry(cache, id -> "survival".equals(id) ? "token-1" : null);
     }
 
     @Test
@@ -99,7 +99,7 @@ class ServerRegistryTest {
     @Test
     void listIsSortedByServerId() {
         Cache<String, ServerState> cache = Caffeine.newBuilder().build();
-        ServerRegistry registry = new ServerRegistry(cache, Map.of("b", "tb", "a", "ta"));
+        ServerRegistry registry = new ServerRegistry(cache, id -> "t" + id);
         registry.markOnline("b", Map.of());
         registry.markOnline("a", Map.of());
 
