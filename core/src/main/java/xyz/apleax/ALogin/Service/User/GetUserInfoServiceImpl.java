@@ -22,13 +22,9 @@ import xyz.apleax.ALogin.VO.UserInfoVO;
 @DamiTopic("user")
 public class GetUserInfoServiceImpl {
     /**
-     * 头像接口路径（相对站点根）
+     * 头像接口路径（相对站点根），不含 size：具体尺寸由调用方按需拼接
      */
     private static final String AVATAR_PATH = "/api/web/user/Avatar";
-    /**
-     * 默认头像边长：前端列表页用 128
-     */
-    private static final int AVATAR_SIZE = 128;
 
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
 
@@ -51,9 +47,9 @@ public class GetUserInfoServiceImpl {
     }
 
     /**
-     * 皮肤头像地址：前端与 Plan 插件按固定尺寸直接引用
+     * 皮肤头像地址：只给到 uuid，尺寸由调用方按需拼（如前端 128、Plan 插件 120）
      */
     private static String avatarUrl(String uuid) {
-        return uuid == null ? null : AVATAR_PATH + "?uuid=" + uuid + "&size=" + AVATAR_SIZE;
+        return uuid == null ? null : AVATAR_PATH + "?uuid=" + uuid;
     }
 }

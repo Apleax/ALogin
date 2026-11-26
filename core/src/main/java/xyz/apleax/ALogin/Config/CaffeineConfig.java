@@ -37,6 +37,10 @@ import java.time.Duration;
 public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                              @Ds("DataBase") IUserConfigService userConfigService) implements LifecycleBean {
     private static final String CACHE_REMOVED_SIMPLE = "键 {} 被移除，原因：{}";
+    /**
+     * 头像渲染缓存的总字节上限：32MB
+     */
+    private static final long AVATAR_RENDER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
 
     private static void onRemoval(Object key, Object value, RemovalCause cause) {
         log.debug(CACHE_REMOVED_SIMPLE, key, cause);
@@ -64,7 +68,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull String, AccountPO> AccountCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -78,7 +82,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull AccountIndexCache, String> AccountIndexCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -106,7 +110,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull String, UserConfigPO> UserConfigCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -142,12 +146,14 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
 
     // 头像渲染结果缓存：key = mcUuid|size|overlay（见 AvatarCacheKeys）。
     // 渲染 128 一档就要 1.4ms 左右，而同一玩家同一尺寸会被反复请求，缓存命中直接回字节。
-    // 单条约 1-3KB，2000 条上限约 2-6MB；换皮肤时按 mcUuid 前缀整组失效。
+    // 按总字节数限额而不是条数：size 由调用方指定（1-512），单条 70B 到 23KB 不等，
+    // 条数上限根本管不住内存——2000 条全是大尺寸能吃掉 45MB。
     @Managed(name = "AvatarRenderCache", index = -100)
     public Cache<@NotNull String, byte[]> AvatarRenderCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(2_000)
+                .maximumWeight(AVATAR_RENDER_CACHE_MAX_BYTES)
+                .weigher((String key, byte[] png) -> png.length)
                 .expireAfterAccess(Duration.ofMinutes(30))
                 .recordStats()
                 .build();
@@ -158,7 +164,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public Cache<@NotNull String, SkinStatusVO> SkinStatusCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .expireAfterWrite(Duration.ofMinutes(10))
                 .recordStats()
                 .build();

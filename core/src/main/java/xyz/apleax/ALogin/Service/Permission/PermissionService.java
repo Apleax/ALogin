@@ -55,12 +55,12 @@ public class PermissionService implements LifecycleBean {
         this.client = client;
         this.accountCache = accountCache;
         this.permissionCache = Caffeine.newBuilder()
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .expireAfterWrite(Duration.ofSeconds(ttl(properties.cacheTtlSeconds(), DEFAULT_CACHE_TTL_SECONDS)))
                 .recordStats()
                 .build(this::loadPermissions);
         this.accountGroupCache = Caffeine.newBuilder()
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .expireAfterWrite(Duration.ofSeconds(ttl(properties.cacheTtlSeconds(), DEFAULT_CACHE_TTL_SECONDS)))
                 .recordStats()
                 .build(this::loadGroups);
