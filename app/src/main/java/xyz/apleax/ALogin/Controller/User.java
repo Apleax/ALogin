@@ -22,6 +22,7 @@ import xyz.apleax.ALogin.Util.ApiResults;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 import xyz.apleax.ALogin.Util.ErrorUtils;
 import xyz.apleax.ALogin.VO.AutoLoginVO;
+import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 import xyz.apleax.ALogin.VO.UserInfoVO;
 
@@ -48,6 +49,12 @@ public class User {
             name = "获取用户配置", description = "返回当前账号的自动登录开关等个人配置")
     public Result<UserConfigVO> Config() {
         return ApiResults.ok(userService.getUserConfig());
+    }
+
+    @Mapping(path = "/SkinStatus", method = MethodType.GET,
+            name = "皮肤处理状态", description = "查询当前账号最近一次皮肤上传的处理进度：IDLE/QUEUED/PROCESSING/SUCCESS/FAILED")
+    public Result<SkinStatusVO> SkinStatus() {
+        return ApiResults.ok(userService.skinStatus());
     }
 
     @Mapping(path = "/AutoLogin", method = MethodType.POST,

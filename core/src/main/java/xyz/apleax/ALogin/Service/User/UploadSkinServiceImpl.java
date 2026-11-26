@@ -6,11 +6,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.mineskin.MineSkinClient;
 import org.mineskin.data.CodeAndMessage;
+import org.mineskin.data.JobInfo;
+import org.mineskin.data.JobStatus;
 import org.mineskin.data.SkinInfo;
 import org.mineskin.data.Variant;
 import org.mineskin.data.Visibility;
 import org.mineskin.exception.MineSkinRequestException;
 import org.mineskin.request.GenerateRequest;
+import org.mineskin.response.JobResponse;
 import org.mineskin.response.MineSkinResponse;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.annotation.Inject;
@@ -60,6 +63,10 @@ public class UploadSkinServiceImpl implements LifecycleBean {
      */
     private static final long MINESKIN_TIMEOUT_SECONDS = 30L;
     /**
+     * 轮询 MineSkin 任务状态的间隔（毫秒）
+     */
+    private static final long MINESKIN_POLL_INTERVAL_MS = 500L;
+    /**
      * MineSkin 请求失败的最大尝试次数（含首次）
      */
     private static final int MINESKIN_MAX_ATTEMPTS = 3;
@@ -76,14 +83,20 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final MineSkinClient skinsClient;
     private final SkinPersistenceService skinPersistenceService;
+    private final SkinStatusServiceImpl skinStatusService;
+    private final AvatarServiceImpl avatarService;
 
     public UploadSkinServiceImpl(
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject MineSkinClient skinsClient,
-            @Inject SkinPersistenceService skinPersistenceService) {
+            @Inject SkinPersistenceService skinPersistenceService,
+            @Inject SkinStatusServiceImpl skinStatusService,
+            @Inject AvatarServiceImpl avatarService) {
         this.accountCache = accountCache;
         this.skinsClient = skinsClient;
         this.skinPersistenceService = skinPersistenceService;
+        this.skinStatusService = skinStatusService;
+        this.avatarService = avatarService;
     }
 
     @Override
@@ -129,6 +142,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             throw ApiException.of(ErrorCode.SKIN_DIMENSION_INVALID);
         }
 
+        skinStatusService.markQueued(account);
         processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(), accountPO.getEmail(), variant, skinData);
         return true;
     }
@@ -158,12 +172,17 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                 byte[] avatarSheet = AvatarRenderer.buildSheet(skinData);
                 writeSkinWithDeadlockRetry(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
                 accountCache.invalidate(account);
+                // 皮肤已换：该玩家所有尺寸的头像缓存立即失效，下一次请求就会渲染新皮肤
+                avatarService.invalidate(mcUuid);
+                skinStatusService.markSuccess(account);
                 log.debug("皮肤异步处理成功，用户: {}", account);
             } catch (SkinProcessException e) {
                 log.warn("皮肤处理失败，用户: {}，原因: {}", account, e.getMessage());
+                skinStatusService.markFailed(account, e.userMessage);
                 MailUtil.sendSkinUploadFailedAsync(email, account, e.userMessage);
             } catch (Exception e) {
                 log.error("皮肤异步处理异常，用户: {}", account, e);
+                skinStatusService.markFailed(account, "服务器处理异常，请稍后重试或联系管理员");
                 MailUtil.sendSkinUploadFailedAsync(email, account, "服务器处理异常，请稍后重试或联系管理员");
             }
         });
@@ -189,10 +208,13 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                         .name(nickName)
                         .variant(playerVariant)
                         .visibility(Visibility.PUBLIC);
-                return skinsClient.queue().submit(request)
-                        .thenCompose(queueResponse -> queueResponse.getJob().waitForCompletion(skinsClient))
-                        .thenCompose(jobResponse -> jobResponse.getOrLoadSkin(skinsClient))
-                        .get(MINESKIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                // 自己拿 jobId 轮询而不是 waitForCompletion：后者内部轮询且无回调，
+                // 拿不到中间状态，前端就只能盲等
+                JobInfo job = skinsClient.queue().submit(request)
+                        .get(MINESKIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .getJob();
+                skinStatusService.markQueued(account);
+                return awaitSkinReady(account, job);
             } catch (TimeoutException e) {
                 if (attempt >= MINESKIN_MAX_ATTEMPTS) throw new SkinProcessException("皮肤处理超时，请稍后重试", e);
                 log.warn("MineSkin 处理超时，重试 {}/{}，用户: {}", attempt, MINESKIN_MAX_ATTEMPTS, account);
@@ -211,6 +233,28 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                 sleepBeforeRetry(attempt);
             }
         }
+    }
+
+    /**
+     * 轮询 MineSkin 任务直到出结果：每轮把状态写进 {@code SkinStatusCache}，前端因此能看到
+     * "排队中 / 生成中（含预计剩余）"，而不是一个只有"成功/失败"的黑盒。
+     */
+    private SkinInfo awaitSkinReady(String account, JobInfo job) throws ExecutionException, InterruptedException, TimeoutException {
+        String jobId = job.id();
+        long deadline = System.currentTimeMillis() + MINESKIN_TIMEOUT_SECONDS * 1000L;
+        while (System.currentTimeMillis() < deadline) {
+            JobResponse response = skinsClient.queue().get(jobId)
+                    .get(MINESKIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            JobInfo current = response.getJob();
+            JobStatus status = current.status();
+            if (status == JobStatus.FAILED || status == JobStatus.UNKNOWN)
+                throw new SkinProcessException("皮肤处理失败，请确认图片符合要求后重试", null);
+            if (status == JobStatus.COMPLETED || status.isDone())
+                return response.getOrLoadSkin(skinsClient).get(MINESKIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            skinStatusService.markProcessing(account, current.eta() > 0 ? current.eta() : null);
+            Thread.sleep(MINESKIN_POLL_INTERVAL_MS);
+        }
+        throw new TimeoutException("等待 MineSkin 处理超时");
     }
 
     private void writeSkinWithDeadlockRetry(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,

@@ -3,6 +3,7 @@ package xyz.apleax.ALogin.Service.Remote;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.core.handle.UploadedFile;
 import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 import xyz.apleax.ALogin.VO.UserInfoVO;
 
@@ -25,6 +26,11 @@ public interface UserService {
      * @param variant 皮肤类型（SLIM/CLASSIC）
      */
     boolean uploadSkin(UploadedFile skin, String variant);
+
+    /**
+     * 当前登录用户最近一次皮肤上传的处理状态
+     */
+    SkinStatusVO skinStatus();
 
     /**
      * 修改昵称

@@ -22,6 +22,7 @@ import xyz.apleax.ALogin.SQL.Service.IUserConfigService;
 import xyz.apleax.ALogin.Service.User.AvatarDefaultProvider;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
+import xyz.apleax.ALogin.VO.SkinStatusVO;
 
 import java.awt.image.BufferedImage;
 import java.time.Duration;
@@ -137,5 +138,29 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .expireAfterWrite(Duration.ofHours(1))
                 .recordStats()
                 .build(AvatarDefaultProvider::resolve);
+    }
+
+    // 头像渲染结果缓存：key = mcUuid|size|overlay（见 AvatarCacheKeys）。
+    // 渲染 128 一档就要 1.4ms 左右，而同一玩家同一尺寸会被反复请求，缓存命中直接回字节。
+    // 单条约 1-3KB，2000 条上限约 2-6MB；换皮肤时按 mcUuid 前缀整组失效。
+    @Managed(name = "AvatarRenderCache", index = -100)
+    public Cache<@NotNull String, byte[]> AvatarRenderCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(2_000)
+                .expireAfterAccess(Duration.ofMinutes(30))
+                .recordStats()
+                .build();
+    }
+
+    // 皮肤处理状态：上传后写入，10 分钟无更新即过期；只放内存，不进库
+    @Managed(name = "SkinStatusCache", index = -100)
+    public Cache<@NotNull String, SkinStatusVO> SkinStatusCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(10_000)
+                .expireAfterWrite(Duration.ofMinutes(10))
+                .recordStats()
+                .build();
     }
 }
