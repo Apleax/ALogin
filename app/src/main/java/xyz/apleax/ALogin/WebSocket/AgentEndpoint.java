@@ -70,7 +70,17 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             return;
         }
         socket.nameAs(serverId);
-        sessions.put(serverId, socket);
+        // 同一 serverId 重复接入（代理重启、TCP 半开后又重连）：先关掉旧连接再登记，
+        // 否则半开的旧 socket 会一直占着 fd 与缓冲区，直到 TCP 自己超时
+        WebSocket previous = sessions.put(serverId, socket);
+        if (previous != null && previous != socket) {
+            log.info("同一 serverId 重新接入，关闭旧连接，serverId={}", serverId);
+            try {
+                previous.close(1000, "replaced");
+            } catch (RuntimeException e) {
+                log.debug("关闭旧连接失败，serverId={}，原因={}", serverId, e.toString());
+            }
+        }
         serverRegistry.markOnline(serverId, data);
         log.info("服务器代理已接入，serverId={}, platform={}, remote={}",
                 serverId, data.get("platform"), socket.remoteAddress());

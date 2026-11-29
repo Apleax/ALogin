@@ -49,7 +49,6 @@ public final class VelocityPlatform implements Platform {
     public Map<String, Object> metrics() {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("online", proxy.getPlayerCount());
-        data.put("avgPing", averagePing());
         data.put("ts", System.currentTimeMillis());
         return data;
     }
@@ -64,13 +63,5 @@ public final class VelocityPlatform implements Platform {
         logger.info(message);
     }
 
-    private long averagePing() {
-        long total = 0;
-        int count = 0;
-        for (Player player : proxy.getAllPlayers()) {
-            total += player.getPing();
-            count++;
-        }
-        return count == 0 ? 0 : total / count;
-    }
+
 }

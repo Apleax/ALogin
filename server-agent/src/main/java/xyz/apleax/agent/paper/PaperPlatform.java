@@ -48,7 +48,6 @@ public final class PaperPlatform implements Platform {
         data.put("max", Bukkit.getMaxPlayers());
         data.put("tps", Math.min(20.0, tps[0]));
         data.put("mspt", Bukkit.getAverageTickTime());
-        data.put("avgPing", averagePing());
         data.put("ts", System.currentTimeMillis());
         return data;
     }
@@ -64,13 +63,5 @@ public final class PaperPlatform implements Platform {
         plugin.getLogger().info(message);
     }
 
-    private int averagePing() {
-        int total = 0;
-        int count = 0;
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            total += player.getPing();
-            count++;
-        }
-        return count == 0 ? 0 : total / count;
-    }
+
 }
