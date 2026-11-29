@@ -47,7 +47,7 @@ public class GetUserInfoServiceImpl {
     }
 
     /**
-     * 皮肤头像地址：只给到 uuid，尺寸由调用方按需拼（如前端 128、Plan 插件 120）
+     * 皮肤头像地址：只给到 uuid，尺寸由调用方拼接
      */
     private static String avatarUrl(String uuid) {
         return uuid == null ? null : AVATAR_PATH + "?uuid=" + uuid;

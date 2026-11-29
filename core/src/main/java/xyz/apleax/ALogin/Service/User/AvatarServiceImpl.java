@@ -22,9 +22,8 @@ import java.util.UUID;
  * 优先用 {@code skin.avatar} 里缓存的 16×8 规范化贴图；存量行为空、或贴图损坏时，现场由 {@code skin.skin_img}
  * 生成（不回写，避免读路径写库）。两者都不可用时回落到服务端配置的默认头像，**永不返回 null**。
  * <p>
- * 渲染结果按 {@code mcUuid|size|overlay} 缓存（{@code AvatarRenderCache}）：128 一档渲染约 1.4ms，
- * 而同一玩家的头像会被前端和 Plan 插件反复请求。仅缓存"有皮肤的玩家"，默认头像走 {@code AvatarDefaultCache}，
- * 不在这里重复占位；换皮肤后由 {@link #invalidate(UUID)} 按 mcUuid 前缀整组失效。
+ * 只有取到皮肤时才写缓存；默认头像由 {@code AvatarDefaultCache} 负责。
+ * 换皮肤后经 {@link #invalidate(UUID)} 失效该玩家的全部条目。
  *
  * @author Apleax
  */

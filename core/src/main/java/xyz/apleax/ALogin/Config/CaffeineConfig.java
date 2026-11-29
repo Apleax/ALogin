@@ -38,7 +38,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                              @Ds("DataBase") IUserConfigService userConfigService) implements LifecycleBean {
     private static final String CACHE_REMOVED_SIMPLE = "键 {} 被移除，原因：{}";
     /**
-     * 头像渲染缓存的总字节上限：32MB
+     * 头像渲染缓存的总字节上限
      */
     private static final long AVATAR_RENDER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
 
@@ -144,10 +144,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .build(AvatarDefaultProvider::resolve);
     }
 
-    // 头像渲染结果缓存：key = mcUuid|size|overlay（见 AvatarCacheKeys）。
-    // 渲染 128 一档就要 1.4ms 左右，而同一玩家同一尺寸会被反复请求，缓存命中直接回字节。
-    // 按总字节数限额而不是条数：size 由调用方指定（1-512），单条 70B 到 23KB 不等，
-    // 条数上限根本管不住内存——2000 条全是大尺寸能吃掉 45MB。
+    // 头像渲染结果缓存：key = mcUuid|size|overlay，按总字节数限额
     @Managed(name = "AvatarRenderCache", index = -100)
     public Cache<@NotNull String, byte[]> AvatarRenderCache() {
         return Caffeine.newBuilder()

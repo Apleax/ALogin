@@ -236,8 +236,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     }
 
     /**
-     * 轮询 MineSkin 任务直到出结果：每轮把状态写进 {@code SkinStatusCache}，前端因此能看到
-     * "排队中 / 生成中（含预计剩余）"，而不是一个只有"成功/失败"的黑盒。
+     * 轮询 MineSkin 任务直到出结果，每轮同步一次皮肤状态。
      */
     private SkinInfo awaitSkinReady(String account, JobInfo job) throws ExecutionException, InterruptedException, TimeoutException {
         String jobId = job.id();

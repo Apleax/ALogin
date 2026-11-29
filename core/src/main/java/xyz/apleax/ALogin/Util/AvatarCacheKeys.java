@@ -7,8 +7,7 @@ import java.util.UUID;
 /**
  * 头像渲染缓存的键与失效规则。
  * <p>
- * 键形如 {@code 7026783d-c75e-3b2f-aa1b-30a8ba84c250|128|false}：同一玩家在不同尺寸/帽子层组合下是不同条目，
- * 换皮肤时必须整组失效，所以键统一以 mcUuid 开头。
+ * 键形如 {@code 7026783d-c75e-3b2f-aa1b-30a8ba84c250|128|false}，以 mcUuid 开头以便整组失效。
  *
  * @author Apleax
  */

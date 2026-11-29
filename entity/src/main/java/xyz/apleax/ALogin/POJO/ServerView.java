@@ -3,7 +3,7 @@ package xyz.apleax.ALogin.POJO;
 /**
  * 服务器状态的对外视图：在存储态之上叠加「心跳是否还在有效期内」与「代理端是否可用」的推导。
  * <p>
- * 判定规则（唯一实现在 {@code ServerRegistry#list()}）：
+ * 判定规则：
  * <ul>
  *     <li>代理（platform=velocity）超过 15 秒没上报 → 自身不可用，原因 {@code heartbeat-timeout}</li>
  *     <li>代理不可用时，所有子服一律不可用，原因 {@code proxy-offline}</li>

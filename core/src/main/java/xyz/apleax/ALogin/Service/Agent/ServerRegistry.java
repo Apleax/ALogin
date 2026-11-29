@@ -17,10 +17,9 @@ import java.util.Map;
 import java.util.function.Function;
 
 /**
- * 服务器代理状态：鉴权、心跳判定与对外的可用性推导。
+ * 服务器代理状态：鉴权、心跳判定与对外的可用性视图。
  * <p>
- * 存储的是"最后一次收到上报时的原始记录"（{@link ServerState}），不做任何过滤；
- * 对外一律走 {@link #list()}，在那里统一做心跳判定与代理门控，保证规则只有一处实现。
+ * 存储保留上报原值（{@link ServerState}），心跳判定与门控统一在 {@link #list()} 完成。
  *
  * @author Apleax
  */
@@ -28,11 +27,11 @@ import java.util.function.Function;
 @Managed
 public class ServerRegistry {
     /**
-     * 代理心跳有效期：3 个上报周期（默认 5 秒一次）
+     * 代理心跳有效期（毫秒）
      */
     static final long PROXY_TIMEOUT_MILLIS = 15_000L;
     /**
-     * 子服心跳有效期：放宽到 30 秒，容忍 GC 抖动导致的偶发丢包
+     * 子服心跳有效期（毫秒）
      */
     static final long BACKEND_TIMEOUT_MILLIS = 30_000L;
     /**

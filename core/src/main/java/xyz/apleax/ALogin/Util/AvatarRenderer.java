@@ -259,10 +259,8 @@ public final class AvatarRenderer {
     }
 
     /**
-     * 把 8×8 贴图按最近邻整数映射铺满 {@code dst}（目标像素取 {@code x*srcW/dstW}）
-     * <p>
-     * 像素映射公式与逐像素 {@code getRGB/setRGB} 完全一致，只是把「读」换成整块 {@code getRGB(..)}、
-     * 「写」换成直接落 {@link DataBufferInt}：放大到 656×656 时省掉 43 万次边界检查与颜色空间转换。
+     * 把 8×8 贴图按最近邻整数映射铺满 {@code dst}（目标像素取 {@code x*srcW/dstW}）。
+     * 读取用整块 {@code getRGB(..)}，写入直接落 {@link DataBufferInt}。
      */
     private static void drawTileNearest(BufferedImage dst, BufferedImage tile) {
         int dstW = dst.getWidth();

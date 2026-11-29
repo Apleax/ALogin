@@ -15,9 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link ServerRegistry} 的鉴权、心跳判定与代理门控。
- * <p>
- * 可用性规则集中实现在 {@code list()}，这里逐条钉死：
- * 代理超时 → 全站不可用；代理正常 → 子服各自按 30 秒判定；不可用时指标一律为 null。
  */
 class ServerRegistryTest {
     private static final long NOW = System.currentTimeMillis();
@@ -122,7 +119,7 @@ class ServerRegistryTest {
 
     @Test
     void backendSurvivesProxyTimeoutLongerThanProxyItself() {
-        // 子服 30 秒、代理 15 秒：20 秒前的心跳对代理已过期，对子服还没过期
+        // 20 秒前的心跳：已超过代理的 15 秒，但没超过子服的 30 秒
         Cache<String, ServerState> cache = newCache();
         cache.put("proxy", state("proxy", "velocity", true, NOW - 20_000, 12, null, null, null));
         cache.put("survival", state("survival", "paper", true, NOW - 20_000, 5, 20, 19.5, 12.3));

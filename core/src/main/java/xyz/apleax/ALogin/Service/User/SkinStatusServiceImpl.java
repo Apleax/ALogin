@@ -11,8 +11,7 @@ import xyz.apleax.ALogin.VO.SkinStatusVO;
 /**
  * 皮肤处理状态：上传后写入，异步处理期间更新，处理结束定格。
  * <p>
- * 状态只放内存（{@code SkinStatusCache}），不落库：它是一个短生命周期的进度条，
- * 重启后回到 {@link SkinStatusVO#IDLE} 是可接受的。
+ * 状态只放内存（{@code SkinStatusCache}），不落库；重启后为 {@link SkinStatusVO#IDLE}。
  *
  * @author Apleax
  */

@@ -11,11 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 头像渲染缓存的容量行为：它按<b>字节</b>限额而不是条数，必须实测确认
- * {@code maximumWeight} + {@code weigher} 真的在淘汰，而不是只"能编译"。
+ * 头像渲染缓存的容量行为：按字节限额时权重累加、超限淘汰。
  * <p>
- * 这里直接调用 {@link CaffeineConfig#AvatarRenderCache()} 拿到真实配置的缓存实例
- * （该方法不依赖注入的服务，可以传 null 构造 record）。
+ * 直接用 {@link CaffeineConfig#AvatarRenderCache()} 构造的实例，测的就是运行时那份配置。
  *
  * @author Apleax
  */
