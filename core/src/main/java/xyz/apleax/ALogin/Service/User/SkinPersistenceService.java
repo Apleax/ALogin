@@ -46,7 +46,7 @@ public class SkinPersistenceService {
     @Transaction
     public void writeSkinAndAccount(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
                                     byte[] avatarSheet, List<GameProfile.Property> properties) {
-        SkinPO existingSkin = skinService.getOne(new LambdaQueryWrapper<SkinPO>()
+        boolean skinExists = skinService.exists(new LambdaQueryWrapper<SkinPO>()
                 .eq(SkinPO::getMcUuid, mcUuid));
 
         // 显式 set：头像贴图生成失败时必须把库里的旧贴图一并置空，否则皮肤已换、头像还是旧的
@@ -56,7 +56,7 @@ public class SkinPersistenceService {
                 .set(SkinPO::getAvatar, avatarSheet)
                 .eq(SkinPO::getMcUuid, mcUuid);
         boolean skinUpdated;
-        if (existingSkin != null) {
+        if (skinExists) {
             skinUpdated = skinService.update(updateWrapper);
         } else {
             SkinPO newSkin = new SkinPO();

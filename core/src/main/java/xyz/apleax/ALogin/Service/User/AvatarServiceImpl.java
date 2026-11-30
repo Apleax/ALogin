@@ -59,10 +59,11 @@ public class AvatarServiceImpl {
             if (cached != null) return cached;
 
             SkinPO skin = skinService.getOne(new LambdaQueryWrapper<SkinPO>()
+                    .select(SkinPO::getId, SkinPO::getAvatar)
                     .eq(SkinPO::getMcUuid, mcUuid));
             if (skin != null) {
                 byte[] sheet = skin.getAvatar();
-                if (sheet == null) sheet = AvatarRenderer.buildSheet(skin.getSkinImg());
+                if (sheet == null) sheet = buildLegacySheet(mcUuid);
                 byte[] png = AvatarRenderer.render(sheet, side, overlay);
                 if (png != null) {
                     renderCache.put(cacheKey, png);
@@ -71,6 +72,16 @@ public class AvatarServiceImpl {
             }
         }
         return defaultProvider.load(side);
+    }
+
+    /**
+     * 存量行没有贴图列时，按 mcUuid 取原始皮肤现生成
+     */
+    private byte[] buildLegacySheet(UUID mcUuid) {
+        SkinPO legacy = skinService.getOne(new LambdaQueryWrapper<SkinPO>()
+                .select(SkinPO::getSkinImg)
+                .eq(SkinPO::getMcUuid, mcUuid));
+        return legacy == null ? null : AvatarRenderer.buildSheet(legacy.getSkinImg());
     }
 
     /**
