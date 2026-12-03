@@ -6,6 +6,7 @@ import javax.imageio.ImageIO;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 
@@ -258,17 +259,33 @@ public final class AvatarRenderer {
     }
 
     /**
-     * 把 8×8 贴图按最近邻整数映射铺满 {@code dst}（目标像素取 {@code x*srcW/dstW}）
+     * 把 8×8 贴图按最近邻整数映射铺满 {@code dst}（目标像素取 {@code x*srcW/dstW}）。
+     * 读取用整块 {@code getRGB(..)}，写入直接落 {@link DataBufferInt}。
      */
     private static void drawTileNearest(BufferedImage dst, BufferedImage tile) {
         int dstW = dst.getWidth();
         int dstH = dst.getHeight();
         int srcW = tile.getWidth();
         int srcH = tile.getHeight();
+        int[] src = new int[srcW * srcH];
+        tile.getRGB(0, 0, srcW, srcH, src, 0, srcW);
+        int[] columnMap = new int[dstW];
+        for (int x = 0; x < dstW; x++)
+            columnMap[x] = (int) ((long) x * srcW / dstW);
+        int[] dstPixels = argbPixels(dst);
+        if (dstPixels == null) {
+            for (int y = 0; y < dstH; y++) {
+                int srcRow = (int) ((long) y * srcH / dstH) * srcW;
+                for (int x = 0; x < dstW; x++)
+                    dst.setRGB(x, y, src[srcRow + columnMap[x]]);
+            }
+            return;
+        }
         for (int y = 0; y < dstH; y++) {
-            int srcY = (int) ((long) y * srcH / dstH);
+            int srcRow = (int) ((long) y * srcH / dstH) * srcW;
+            int row = y * dstW;
             for (int x = 0; x < dstW; x++)
-                dst.setRGB(x, y, tile.getRGB((int) ((long) x * srcW / dstW), srcY));
+                dstPixels[row + x] = src[srcRow + columnMap[x]];
         }
     }
 
@@ -281,19 +298,37 @@ public final class AvatarRenderer {
         int height = layer.getHeight();
         int shadowWidth = width + pad * 2;
         int shadowHeight = height + pad * 2;
+        int[] layerPixels = new int[width * height];
+        layer.getRGB(0, 0, width, height, layerPixels, 0, width);
         int[] alpha = new int[shadowWidth * shadowHeight];
         for (int y = 0; y < height; y++)
             for (int x = 0; x < width; x++)
-                alpha[(y + pad) * shadowWidth + (x + pad)] = (layer.getRGB(x, y) >>> 24) & 0xFF;
+                alpha[(y + pad) * shadowWidth + (x + pad)] = (layerPixels[y * width + x] >>> 24) & 0xFF;
         for (int pass = 0; pass < 3; pass++) boxBlur(alpha, shadowWidth, shadowHeight, radius);
 
         int maxAlpha = Math.round(255 * MCCAG_SHADOW_ALPHA);
         BufferedImage shadow = new BufferedImage(shadowWidth, shadowHeight, BufferedImage.TYPE_INT_ARGB);
+        int[] shadowPixels = argbPixels(shadow);
         for (int i = 0; i < alpha.length; i++) {
             int a = alpha[i] * maxAlpha / 255;
-            if (a > 0) shadow.setRGB(i % shadowWidth, i / shadowWidth, a << 24);
+            if (a > 0) {
+                if (shadowPixels != null) shadowPixels[i] = a << 24;
+                else shadow.setRGB(i % shadowWidth, i / shadowWidth, a << 24);
+            }
         }
         return shadow;
+    }
+
+    /**
+     * 取 TYPE_INT_ARGB 图像的像素数组；类型不符返回 {@code null}，调用方回落到 {@code getRGB/setRGB}。
+     * <p>
+     * 只对"本类自己 new 出来的整幅图像"使用：{@code getSubimage} 返回的视图其数据缓冲带父图偏移，
+     * 不能直接按下标访问，所以读取一侧一律走 {@code getRGB} 整块拷贝。
+     */
+    private static int[] argbPixels(BufferedImage image) {
+        if (image.getType() != BufferedImage.TYPE_INT_ARGB) return null;
+        if (!(image.getRaster().getDataBuffer() instanceof DataBufferInt buffer)) return null;
+        return buffer.getData();
     }
 
     /**
@@ -332,9 +367,19 @@ public final class AvatarRenderer {
      * 把 {@code src} 的 8×8 块按坐标搬到 {@code dst}（逐像素，alpha 原样保留）。
      */
     private static void copyTile(BufferedImage src, BufferedImage dst, int srcX, int srcY, int dstX, int dstY) {
-        for (int y = 0; y < TILE; y++)
-            for (int x = 0; x < TILE; x++)
-                dst.setRGB(dstX + x, dstY + y, src.getRGB(srcX + x, srcY + y));
+        int[] block = new int[TILE * TILE];
+        src.getRGB(srcX, srcY, TILE, TILE, block, 0, TILE);
+        int dstW = dst.getWidth();
+        int[] dstPixels = argbPixels(dst);
+        for (int y = 0; y < TILE; y++) {
+            int dstRow = (dstY + y) * dstW + dstX;
+            int srcRow = y * TILE;
+            for (int x = 0; x < TILE; x++) {
+                int pixel = block[srcRow + x];
+                if (dstPixels != null) dstPixels[dstRow + x] = pixel;
+                else dst.setRGB(dstX + x, dstY + y, pixel);
+            }
+        }
     }
 
     private static byte[] encode(BufferedImage image) {

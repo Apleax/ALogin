@@ -31,7 +31,6 @@ public final class MailUtil {
 
     private static final String TPL_VERIFY_CODE = "email/RegVerifyCode.html";
     private static final String TPL_PASSWORD_RESET_NOTIFY = "email/PasswordResetNotify.html";
-    private static final String TPL_SKIN_UPLOAD_FAILED = "email/SkinUploadFailed.html";
     private static final String TPL_PERMISSION_CHANGE_NOTIFY = "email/PermissionChangeNotify.html";
 
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ISO_LOCAL_DATE;
@@ -93,18 +92,6 @@ public final class MailUtil {
      * @param account 账号
      * @param reason  用户可读的失败原因
      */
-    public static void sendSkinUploadFailedAsync(String toEmail, String account, String reason) {
-        if (toEmail == null || toEmail.isBlank()) {
-            log.debug("收件人为空，跳过皮肤上传失败提醒");
-            return;
-        }
-        String subject = "[" + serverName + "] 皮肤上传失败";
-        sendTemplateAsync(toEmail, subject, TPL_SKIN_UPLOAD_FAILED, Map.of(
-                "<account/>", account,
-                "<reason/>", reason,
-                "<time/>", LocalDateTime.now().format(DATETIME_FMT)
-        ));
-    }
 
     /**
      * 异步发送 LuckPerms 权限变更通知邮件（高敏操作，批量发送给预配置的收件人列表）。

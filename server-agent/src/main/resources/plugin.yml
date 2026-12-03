@@ -1,0 +1,6 @@
+name: ALoginAgent
+version: ${project.version}
+main: xyz.apleax.agent.paper.PaperAgent
+api-version: '1.21'
+description: ALogin 服务器数据上报代理
+author: Apleax

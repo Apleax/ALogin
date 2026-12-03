@@ -117,3 +117,10 @@ Premium:
     timeout-ms: 3500
     # 断言时间戳允许的时钟偏移（秒）
     clock-skew-seconds: 120
+
+# ===== 服务器代理接入 =====
+# Paper / Velocity 服务端代理经 WebSocket 上报玩家数、TPS、MSPT
+agent:
+  # 键为代理配置里的 server-id，值为该服务器上报用的 token
+  servers:
+    # survival: "替换为随机 token"

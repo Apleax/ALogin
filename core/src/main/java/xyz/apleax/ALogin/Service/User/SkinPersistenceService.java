@@ -7,9 +7,11 @@ import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
 import org.noear.solon.data.annotation.Transaction;
 import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.SkinLibraryPO;
 import xyz.apleax.ALogin.PO.SkinPO;
 import xyz.apleax.ALogin.POJO.GameProfile;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 
 import java.sql.SQLException;
@@ -26,11 +28,38 @@ import java.util.UUID;
 public class SkinPersistenceService {
     private final IAccountService accountService;
     private final ISkinService skinService;
+    private final ISkinLibraryService skinLibraryService;
 
     public SkinPersistenceService(@Ds("DataBase") IAccountService accountService,
-                                  @Ds("DataBase") ISkinService skinService) {
+                                  @Ds("DataBase") ISkinService skinService,
+                                  @Ds("DataBase") ISkinLibraryService skinLibraryService) {
         this.accountService = accountService;
         this.skinService = skinService;
+        this.skinLibraryService = skinLibraryService;
+    }
+
+    /**
+     * 在同一事务内写入衣柜条目；{@code applyNow} 为真时同时更新当前生效的皮肤与账号档案。
+     *
+     * @return 新建条目的 id
+     */
+    @Transaction
+    public long addLibraryItem(String account, UUID mcUuid, UUID skinUuid, String fileHash, String variant,
+                               byte[] skinData, byte[] avatarSheet, List<GameProfile.Property> properties,
+                               boolean applyNow) {
+        SkinLibraryPO item = new SkinLibraryPO();
+        item.setAccount(account);
+        item.setSkinUuid(skinUuid);
+        item.setFileHash(fileHash);
+        item.setVariant(variant);
+        item.setSkinImg(skinData);
+        item.setAvatar(avatarSheet);
+        item.setProperties(properties);
+        item.setCreatedAt(System.currentTimeMillis());
+        if (!skinLibraryService.save(item))
+            throw new IllegalStateException("衣柜条目写入失败, account=" + account);
+        if (applyNow) upsertSkinAndAccount(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
+        return item.getId();
     }
 
     /**
@@ -46,7 +75,15 @@ public class SkinPersistenceService {
     @Transaction
     public void writeSkinAndAccount(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
                                     byte[] avatarSheet, List<GameProfile.Property> properties) {
-        SkinPO existingSkin = skinService.getOne(new LambdaQueryWrapper<SkinPO>()
+        upsertSkinAndAccount(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
+    }
+
+    /**
+     * 写入当前生效的皮肤行与账号档案，二者必须同事务
+     */
+    private void upsertSkinAndAccount(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
+                                      byte[] avatarSheet, List<GameProfile.Property> properties) {
+        boolean skinExists = skinService.exists(new LambdaQueryWrapper<SkinPO>()
                 .eq(SkinPO::getMcUuid, mcUuid));
 
         // 显式 set：头像贴图生成失败时必须把库里的旧贴图一并置空，否则皮肤已换、头像还是旧的
@@ -56,7 +93,7 @@ public class SkinPersistenceService {
                 .set(SkinPO::getAvatar, avatarSheet)
                 .eq(SkinPO::getMcUuid, mcUuid);
         boolean skinUpdated;
-        if (existingSkin != null) {
+        if (skinExists) {
             skinUpdated = skinService.update(updateWrapper);
         } else {
             SkinPO newSkin = new SkinPO();
@@ -86,12 +123,18 @@ public class SkinPersistenceService {
     /**
      * 判断异常链中是否含 SQL 完整性约束冲突（SQLState 23xxx），跨方言通用。
      */
-    private static boolean isDuplicateKey(Throwable t) {
+    public static boolean isDuplicateKey(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause())
-            if (c instanceof SQLException sqlEx) {
-                String state = sqlEx.getSQLState();
-                if (state != null && state.startsWith("23")) return true;
-            }
+            if (c instanceof SQLException sqlEx && isDuplicateEntry(sqlEx)) return true;
         return false;
+    }
+
+    /**
+     * 只认重复键；外键、非空等其它完整性错误不当作重复
+     */
+    private static boolean isDuplicateEntry(SQLException e) {
+        if (e.getErrorCode() == 1062) return true;
+        String message = e.getMessage();
+        return "23000".equals(e.getSQLState()) && message != null && message.contains("Duplicate entry");
     }
 }

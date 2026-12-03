@@ -53,7 +53,7 @@ public class PremiumAssertionService {
      * 会话 UUID → 正版断言（仅存校验通过的）
      */
     private static final Cache<UUID, PremiumAssertion> SESSION_ASSERTIONS = Caffeine.newBuilder()
-            .maximumSize(10_000)
+            .maximumSize(3_000)
             .expireAfterWrite(Duration.ofMinutes(10))
             .build();
 
@@ -61,7 +61,7 @@ public class PremiumAssertionService {
      * 已使用挑战（防断言重放；挑战随机生成，正常不应复用）
      */
     private static final Cache<String, Boolean> USED_CHALLENGES = Caffeine.newBuilder()
-            .maximumSize(10_000)
+            .maximumSize(3_000)
             .expireAfterWrite(Duration.ofMinutes(5))
             .build();
 

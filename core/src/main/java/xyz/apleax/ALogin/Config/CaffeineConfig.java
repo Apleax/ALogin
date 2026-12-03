@@ -1,6 +1,7 @@
 package xyz.apleax.ALogin.Config;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -13,6 +14,7 @@ import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
+import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
@@ -20,6 +22,7 @@ import xyz.apleax.ALogin.SQL.Service.IUserConfigService;
 import xyz.apleax.ALogin.Service.User.AvatarDefaultProvider;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
+import xyz.apleax.ALogin.VO.SkinStatusVO;
 
 import java.awt.image.BufferedImage;
 import java.time.Duration;
@@ -34,6 +37,10 @@ import java.time.Duration;
 public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                              @Ds("DataBase") IUserConfigService userConfigService) implements LifecycleBean {
     private static final String CACHE_REMOVED_SIMPLE = "键 {} 被移除，原因：{}";
+    /**
+     * 头像渲染缓存的总字节上限
+     */
+    private static final long AVATAR_RENDER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
 
     private static void onRemoval(Object key, Object value, RemovalCause cause) {
         log.debug(CACHE_REMOVED_SIMPLE, key, cause);
@@ -61,7 +68,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull String, AccountPO> AccountCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -75,7 +82,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull AccountIndexCache, String> AccountIndexCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -103,7 +110,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public LoadingCache<@NotNull String, UserConfigPO> UserConfigCache() {
         return Caffeine.newBuilder()
                 .removalListener(CaffeineConfig::onRemoval)
-                .maximumSize(10_000)
+                .maximumSize(3_000)
                 .initialCapacity(2000)
                 .expireAfterAccess(Duration.ofHours(12))
                 .refreshAfterWrite(Duration.ofHours(1))
@@ -113,6 +120,16 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                             .eq(UserConfigPO::getAccount, account));
                     return userConfig == null ? UserConfigPO.defaults(account) : userConfig;
                 });
+    }
+
+    // 服务器代理状态缓存：键为 server-id，值由 Agent 上报更新，不需要加载器
+    @Managed(name = "ServerStateCache", index = -100)
+    public Cache<@NotNull String, ServerState> ServerStateCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(64)
+                .recordStats()
+                .build();
     }
 
     // 默认头像缓存：key = 配置的来源（Avatar.default-source）。加载失败返回 null，
@@ -125,5 +142,28 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .expireAfterWrite(Duration.ofHours(1))
                 .recordStats()
                 .build(AvatarDefaultProvider::resolve);
+    }
+
+    // 头像渲染结果缓存：key = mcUuid|size|overlay，按总字节数限额
+    @Managed(name = "AvatarRenderCache", index = -100)
+    public Cache<@NotNull String, byte[]> AvatarRenderCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumWeight(AVATAR_RENDER_CACHE_MAX_BYTES)
+                .weigher((String key, byte[] png) -> png.length)
+                .expireAfterAccess(Duration.ofMinutes(30))
+                .recordStats()
+                .build();
+    }
+
+    // 皮肤处理状态：上传后写入，10 分钟无更新即过期；只放内存，不进库
+    @Managed(name = "SkinStatusCache", index = -100)
+    public Cache<@NotNull String, SkinStatusVO> SkinStatusCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(3_000)
+                .expireAfterWrite(Duration.ofMinutes(10))
+                .recordStats()
+                .build();
     }
 }

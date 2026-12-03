@@ -46,3 +46,6 @@ replay_pid*.log
 /dist/
 
 /docs/
+
+# 临时脚本与产物
+/.tmp/

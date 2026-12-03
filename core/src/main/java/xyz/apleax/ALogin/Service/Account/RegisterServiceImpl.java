@@ -134,6 +134,7 @@ public class RegisterServiceImpl {
         try {
             libreLoginPOS = libreLoginMapper.selectList(
                     new LambdaQueryWrapper<LibreLoginPO>()
+                            .select(LibreLoginPO::getUuid, LibreLoginPO::getJoined, LibreLoginPO::getLastNickname)
                             .eq(LibreLoginPO::getEmail, accountBO.getEmail())
                             .orderByAsc(LibreLoginPO::getJoined));
         } catch (RuntimeException e) {
