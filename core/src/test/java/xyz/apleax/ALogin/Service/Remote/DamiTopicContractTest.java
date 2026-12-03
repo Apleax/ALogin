@@ -13,6 +13,7 @@ import xyz.apleax.ALogin.Service.User.AvatarServiceImpl;
 import xyz.apleax.ALogin.Service.User.ChangeNickNameServiceImpl;
 import xyz.apleax.ALogin.Service.User.GameProfileServiceImpl;
 import xyz.apleax.ALogin.Service.User.GetUserInfoServiceImpl;
+import xyz.apleax.ALogin.Service.User.SkinLibraryServiceImpl;
 import xyz.apleax.ALogin.Service.User.SkinStatusServiceImpl;
 import xyz.apleax.ALogin.Service.User.UploadSkinServiceImpl;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
@@ -39,7 +40,8 @@ class DamiTopicContractTest {
             PremiumService.class, List.of(PremiumServiceImpl.class),
             UserService.class, List.of(GetUserInfoServiceImpl.class, UploadSkinServiceImpl.class,
                     ChangeNickNameServiceImpl.class, GameProfileServiceImpl.class, AvatarServiceImpl.class,
-                    UserConfigServiceImpl.class, SkinStatusServiceImpl.class));
+                    UserConfigServiceImpl.class, SkinStatusServiceImpl.class,
+                    SkinLibraryServiceImpl.class));
 
     @Test
     void implTopicsMatchInterface() {

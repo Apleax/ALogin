@@ -3,6 +3,7 @@ package xyz.apleax.ALogin.Service.Remote;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.core.handle.UploadedFile;
 import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 import xyz.apleax.ALogin.VO.UserInfoVO;
@@ -31,6 +32,34 @@ public interface UserService {
      * 当前登录用户最近一次皮肤上传的处理状态
      */
     SkinStatusVO skinStatus();
+
+    /**
+     * 当前登录用户的皮肤衣柜
+     */
+    SkinLibraryVO getSkinLibrary();
+
+    /**
+     * 把衣柜条目设为当前使用的皮肤
+     *
+     * @param id 衣柜条目 id
+     */
+    boolean useSkinLibraryItem(Long id);
+
+    /**
+     * 删除衣柜条目
+     *
+     * @param id 衣柜条目 id
+     */
+    boolean deleteSkinLibraryItem(Long id);
+
+    /**
+     * 渲染衣柜条目的预览头像
+     *
+     * @param id      衣柜条目 id
+     * @param size    输出边长，越界裁剪到 1-512
+     * @param overlay 是否叠加帽子层
+     */
+    byte[] skinAvatarItem(Long id, int size, boolean overlay);
 
     /**
      * 修改昵称

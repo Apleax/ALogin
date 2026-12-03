@@ -29,40 +29,62 @@ public class SkinStatusServiceImpl {
      */
     public SkinStatusVO skinStatus() {
         String account = StpUtil.getLoginIdAsString();
+        return statusOf(account);
+    }
+
+    /**
+     * 指定账号的皮肤处理状态，没记录时返回 {@link SkinStatusVO#idle()}
+     */
+    public SkinStatusVO statusOf(String account) {
         SkinStatusVO status = account == null ? null : statusCache.getIfPresent(account);
         return status == null ? SkinStatusVO.idle() : status;
+    }
+
+    /**
+     * 抢占一次上传：已有排队或处理中的任务时返回 {@code false}
+     */
+    public boolean tryBegin(String account) {
+        if (account == null) return false;
+        java.util.concurrent.atomic.AtomicBoolean won = new java.util.concurrent.atomic.AtomicBoolean(false);
+        statusCache.asMap().compute(account, (key, current) -> {
+            if (current != null && (SkinStatusVO.QUEUED.equals(current.status())
+                    || SkinStatusVO.PROCESSING.equals(current.status()))) return current;
+            won.set(true);
+            return new SkinStatusVO(SkinStatusVO.QUEUED, null, null, System.currentTimeMillis(), null);
+        });
+        return won.get();
     }
 
     /**
      * 已提交到 MineSkin 队列
      */
     public void markQueued(String account) {
-        put(account, SkinStatusVO.QUEUED, null, null);
+        put(account, SkinStatusVO.QUEUED, null, null, null);
     }
 
     /**
      * MineSkin 生成中，{@code eta} 为预计剩余毫秒
      */
     public void markProcessing(String account, Long eta) {
-        put(account, SkinStatusVO.PROCESSING, eta, null);
+        put(account, SkinStatusVO.PROCESSING, eta, null, null);
     }
 
     /**
-     * 皮肤已写库
+     * 皮肤已写入衣柜，{@code libraryId} 指向新条目
      */
-    public void markSuccess(String account) {
-        put(account, SkinStatusVO.SUCCESS, null, null);
+    public void markSuccess(String account, Long libraryId) {
+        put(account, SkinStatusVO.SUCCESS, null, null, libraryId == null ? null : String.valueOf(libraryId));
     }
 
     /**
      * 处理失败，{@code message} 是给用户看的原因
      */
     public void markFailed(String account, String message) {
-        put(account, SkinStatusVO.FAILED, null, message);
+        put(account, SkinStatusVO.FAILED, null, message, null);
     }
 
-    private void put(String account, String status, Long eta, String message) {
+    private void put(String account, String status, Long eta, String message, String libraryId) {
         if (account == null) return;
-        statusCache.put(account, new SkinStatusVO(status, eta, message, System.currentTimeMillis()));
+        statusCache.put(account, new SkinStatusVO(status, eta, message, System.currentTimeMillis(), libraryId));
     }
 }

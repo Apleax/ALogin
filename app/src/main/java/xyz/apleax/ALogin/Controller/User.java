@@ -22,6 +22,7 @@ import xyz.apleax.ALogin.Util.ApiResults;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 import xyz.apleax.ALogin.Util.ErrorUtils;
 import xyz.apleax.ALogin.VO.AutoLoginVO;
+import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 import xyz.apleax.ALogin.VO.UserInfoVO;
@@ -87,31 +88,88 @@ public class User {
             badRequest(ctx, ErrorCode.AVATAR_UUID_INVALID);
             return;
         }
-        int side = AvatarRenderer.DEFAULT_SIZE;
-        if (size != null && !size.isBlank()) {
-            try {
-                side = AvatarRenderer.clampSize(Integer.parseInt(size.trim()));
-            } catch (NumberFormatException e) {
-                badRequest(ctx, ErrorCode.AVATAR_SIZE_INVALID);
-                return;
-            }
-        }
-        // overlay 是开关：只认 true/false（大小写不敏感），缺省或空值按 false；其它值直接报错，避免"看起来生效其实没有"
-        boolean withOverlay = false;
-        if (overlay != null && !overlay.isBlank()) {
-            String value = overlay.trim();
-            if ("true".equalsIgnoreCase(value)) withOverlay = true;
-            else if (!"false".equalsIgnoreCase(value)) {
-                badRequest(ctx, ErrorCode.AVATAR_OVERLAY_INVALID);
-                return;
-            }
-        }
-        // scale / default 参数不声明即被忽略
+        Integer side = parseSide(ctx, size);
+        if (side == null) return;
+        Boolean withOverlay = parseOverlay(ctx, overlay);
+        if (withOverlay == null) return;
         byte[] png = userService.avatar(uuid, side, withOverlay);
-        if (png == null) png = AvatarRenderer.placeholder(side);
+        writeImage(ctx, png, side);
+    }
+
+    @Mapping(path = "/SkinLibrary", method = MethodType.GET,
+            name = "皮肤衣柜", description = "返回当前账号的衣柜条目、上限与正在使用的那一条")
+    public Result<SkinLibraryVO> SkinLibrary() {
+        return ApiResults.ok(userService.getSkinLibrary());
+    }
+
+    @Mapping(path = "/SkinLibrary/Use", method = MethodType.POST,
+            name = "使用衣柜皮肤", description = "把衣柜里的一条设为当前使用的皮肤，切换后头像立即刷新")
+    public Result<Boolean> UseSkinLibraryItem(String id) {
+        return ApiResults.ok(userService.useSkinLibraryItem(parseItemId(id)));
+    }
+
+    @Mapping(path = "/SkinLibrary", method = MethodType.DELETE,
+            name = "删除衣柜皮肤", description = "删除衣柜条目；正在使用的那条需要先切换再删")
+    public Result<Boolean> DeleteSkinLibraryItem(String id) {
+        return ApiResults.ok(userService.deleteSkinLibraryItem(parseItemId(id)));
+    }
+
+    @Mapping(path = "/SkinAvatar", method = MethodType.GET,
+            name = "衣柜皮肤预览", description = "按条目 id 渲染预览头像 PNG；size(1-512)、overlay(true/false，缺省 false)")
+    public void SkinAvatar(String id, String size, String overlay, Context ctx) throws Throwable {
+        Long itemId = parseItemId(id);
+        Integer side = parseSide(ctx, size);
+        if (side == null) return;
+        Boolean withOverlay = parseOverlay(ctx, overlay);
+        if (withOverlay == null) return;
+        byte[] png = userService.skinAvatarItem(itemId, side, withOverlay);
+        writeImage(ctx, png, side);
+    }
+
+    /**
+     * 解析衣柜条目 id；缺参或非法一律按"条目不存在"处理
+     */
+    private static Long parseItemId(String id) {
+        if (id == null || id.isBlank()) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        try {
+            return Long.valueOf(id.trim());
+        } catch (NumberFormatException e) {
+            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        }
+    }
+
+    /**
+     * 解析尺寸参数；非法时已写好 400 响应并返回 {@code null}
+     */
+    private static Integer parseSide(Context ctx, String size) throws Throwable {
+        if (size == null || size.isBlank()) return AvatarRenderer.DEFAULT_SIZE;
+        try {
+            return AvatarRenderer.clampSize(Integer.parseInt(size.trim()));
+        } catch (NumberFormatException e) {
+            badRequest(ctx, ErrorCode.AVATAR_SIZE_INVALID);
+            return null;
+        }
+    }
+
+    /**
+     * 解析帽子层开关；只认 true/false（大小写不敏感），非法时已写好 400 响应并返回 {@code null}
+     */
+    private static Boolean parseOverlay(Context ctx, String overlay) throws Throwable {
+        if (overlay == null || overlay.isBlank()) return false;
+        String value = overlay.trim();
+        if ("true".equalsIgnoreCase(value)) return true;
+        if ("false".equalsIgnoreCase(value)) return false;
+        badRequest(ctx, ErrorCode.AVATAR_OVERLAY_INVALID);
+        return null;
+    }
+
+    /**
+     * 输出 PNG；{@code png} 为空时用占位头像兜底
+     */
+    private static void writeImage(Context ctx, byte[] png, int side) throws Throwable {
         ctx.contentType("image/png");
         ctx.headerSet("Cache-Control", "public, max-age=" + AvatarConfig.cacheSeconds());
-        ctx.output(png);
+        ctx.output(png == null ? AvatarRenderer.placeholder(side) : png);
     }
 
     private static void badRequest(Context ctx, ErrorCode code) throws Throwable {

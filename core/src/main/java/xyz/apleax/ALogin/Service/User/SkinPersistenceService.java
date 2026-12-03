@@ -7,9 +7,11 @@ import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
 import org.noear.solon.data.annotation.Transaction;
 import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.SkinLibraryPO;
 import xyz.apleax.ALogin.PO.SkinPO;
 import xyz.apleax.ALogin.POJO.GameProfile;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 
 import java.sql.SQLException;
@@ -26,11 +28,38 @@ import java.util.UUID;
 public class SkinPersistenceService {
     private final IAccountService accountService;
     private final ISkinService skinService;
+    private final ISkinLibraryService skinLibraryService;
 
     public SkinPersistenceService(@Ds("DataBase") IAccountService accountService,
-                                  @Ds("DataBase") ISkinService skinService) {
+                                  @Ds("DataBase") ISkinService skinService,
+                                  @Ds("DataBase") ISkinLibraryService skinLibraryService) {
         this.accountService = accountService;
         this.skinService = skinService;
+        this.skinLibraryService = skinLibraryService;
+    }
+
+    /**
+     * 在同一事务内写入衣柜条目；{@code applyNow} 为真时同时更新当前生效的皮肤与账号档案。
+     *
+     * @return 新建条目的 id
+     */
+    @Transaction
+    public long addLibraryItem(String account, UUID mcUuid, UUID skinUuid, String fileHash, String variant,
+                               byte[] skinData, byte[] avatarSheet, List<GameProfile.Property> properties,
+                               boolean applyNow) {
+        SkinLibraryPO item = new SkinLibraryPO();
+        item.setAccount(account);
+        item.setSkinUuid(skinUuid);
+        item.setFileHash(fileHash);
+        item.setVariant(variant);
+        item.setSkinImg(skinData);
+        item.setAvatar(avatarSheet);
+        item.setProperties(properties);
+        item.setCreatedAt(System.currentTimeMillis());
+        if (!skinLibraryService.save(item))
+            throw new IllegalStateException("衣柜条目写入失败, account=" + account);
+        if (applyNow) upsertSkinAndAccount(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
+        return item.getId();
     }
 
     /**
@@ -46,6 +75,14 @@ public class SkinPersistenceService {
     @Transaction
     public void writeSkinAndAccount(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
                                     byte[] avatarSheet, List<GameProfile.Property> properties) {
+        upsertSkinAndAccount(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
+    }
+
+    /**
+     * 写入当前生效的皮肤行与账号档案，二者必须同事务
+     */
+    private void upsertSkinAndAccount(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
+                                      byte[] avatarSheet, List<GameProfile.Property> properties) {
         boolean skinExists = skinService.exists(new LambdaQueryWrapper<SkinPO>()
                 .eq(SkinPO::getMcUuid, mcUuid));
 
@@ -86,7 +123,7 @@ public class SkinPersistenceService {
     /**
      * 判断异常链中是否含 SQL 完整性约束冲突（SQLState 23xxx），跨方言通用。
      */
-    private static boolean isDuplicateKey(Throwable t) {
+    public static boolean isDuplicateKey(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause())
             if (c instanceof SQLException sqlEx) {
                 String state = sqlEx.getSQLState();

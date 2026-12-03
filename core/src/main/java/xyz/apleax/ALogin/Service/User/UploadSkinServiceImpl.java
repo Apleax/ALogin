@@ -1,6 +1,7 @@
 package xyz.apleax.ALogin.Service.User;
 
 import cn.dev33.satoken.stp.StpUtil;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
@@ -23,21 +24,26 @@ import org.noear.solon.core.handle.UploadedFile;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.SkinLibraryPO;
+import xyz.apleax.ALogin.PO.SkinPO;
 import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
+import xyz.apleax.ALogin.SQL.Service.ISkinService;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
-import xyz.apleax.ALogin.Util.MailUtil;
 
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 
 /**
- * 皮肤上传
+ * 皮肤上传：同步阶段只做校验，通过后写入衣柜的活交给异步线程
  *
  * @author Apleax
  */
@@ -85,18 +91,24 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     private final SkinPersistenceService skinPersistenceService;
     private final SkinStatusServiceImpl skinStatusService;
     private final AvatarServiceImpl avatarService;
+    private final ISkinLibraryService skinLibraryService;
+    private final ISkinService skinService;
 
     public UploadSkinServiceImpl(
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject MineSkinClient skinsClient,
             @Inject SkinPersistenceService skinPersistenceService,
             @Inject SkinStatusServiceImpl skinStatusService,
-            @Inject AvatarServiceImpl avatarService) {
+            @Inject AvatarServiceImpl avatarService,
+            @Inject ISkinLibraryService skinLibraryService,
+            @Inject ISkinService skinService) {
         this.accountCache = accountCache;
         this.skinsClient = skinsClient;
         this.skinPersistenceService = skinPersistenceService;
         this.skinStatusService = skinStatusService;
         this.avatarService = avatarService;
+        this.skinLibraryService = skinLibraryService;
+        this.skinService = skinService;
     }
 
     @Override
@@ -105,7 +117,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     }
 
     /**
-     * 皮肤上传入口：同步只做校验，皮肤格式正确立即返回，实际处理转异步。
+     * 上传皮肤到衣柜：同步只做校验与查重，通过后立即返回，MineSkin 处理与入库转异步
      */
     public boolean uploadSkin(UploadedFile skin, String variant) throws IOException {
         String extension = skin.getExtension();
@@ -142,16 +154,29 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             throw ApiException.of(ErrorCode.SKIN_DIMENSION_INVALID);
         }
 
-        skinStatusService.markQueued(account);
-        processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(), accountPO.getEmail(), variant, skinData);
+        // 一次取出该账号已有的条目（最多 5 条），同时完成查重与容量判断
+        String fileHash = sha256Hex(skinData);
+        List<SkinLibraryPO> existing = skinLibraryService.list(new LambdaQueryWrapper<SkinLibraryPO>()
+                .select(SkinLibraryPO::getId, SkinLibraryPO::getFileHash)
+                .eq(SkinLibraryPO::getAccount, account));
+        for (SkinLibraryPO row : existing)
+            if (fileHash.equalsIgnoreCase(row.getFileHash()))
+                throw ApiException.of(ErrorCode.SKIN_LIBRARY_DUPLICATE);
+        if (existing.size() >= SkinLibraryServiceImpl.LIBRARY_LIMIT)
+            throw ApiException.of(ErrorCode.SKIN_LIBRARY_FULL);
+        if (!skinStatusService.tryBegin(account))
+            throw ApiException.of(ErrorCode.SKIN_UPLOAD_IN_PROGRESS);
+
+        processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(),
+                variant, fileHash, skinData);
         return true;
     }
 
     /**
-     * 异步处理皮肤：MineSkin 提交（网络失败重试）→ 写库（死锁重试）→ 失效缓存；
-     * 任一环节最终失败则发邮件提醒用户。
+     * 异步处理：MineSkin 生成并签名 → 写入衣柜（首次上传同时应用）→ 失效缓存
      */
-    private void processSkinAsync(String account, UUID mcUuid, String nickName, String email, String variant, byte[] skinData) {
+    private void processSkinAsync(String account, UUID mcUuid, String nickName, String variant,
+                                  String fileHash, byte[] skinData) {
         skinExecutor.submit(() -> {
             try {
                 SkinInfo skinInfo = submitToMineSkin(account, nickName, variant, skinData);
@@ -168,22 +193,24 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                         skinInfo.texture().data().value(),
                         skinInfo.texture().data().signature()));
 
-                // 头像贴图在事务外生成：纯 CPU 操作；生成失败不阻断皮肤保存（avatar 置空，读路径会现场生成）
+                // 头像贴图在事务外生成：纯 CPU 操作；生成失败不阻断保存（avatar 置空，读路径会现场生成）
                 byte[] avatarSheet = AvatarRenderer.buildSheet(skinData);
-                writeSkinWithDeadlockRetry(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
+                boolean firstUpload = !skinService.exists(new LambdaQueryWrapper<SkinPO>()
+                        .eq(SkinPO::getMcUuid, mcUuid));
+                long libraryId = writeLibraryWithRetry(account, mcUuid, skinUuid, fileHash,
+                        normalizeVariant(variant), skinData, avatarSheet, properties, firstUpload);
+
                 accountCache.invalidate(account);
-                // 皮肤已换：该玩家所有尺寸的头像缓存立即失效，下一次请求就会渲染新皮肤
-                avatarService.invalidate(mcUuid);
-                skinStatusService.markSuccess(account);
-                log.debug("皮肤异步处理成功，用户: {}", account);
+                // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像
+                if (firstUpload) avatarService.invalidate(mcUuid);
+                skinStatusService.markSuccess(account, libraryId);
+                log.debug("皮肤已加入衣柜，用户: {}，条目: {}，首次应用: {}", account, libraryId, firstUpload);
             } catch (SkinProcessException e) {
                 log.warn("皮肤处理失败，用户: {}，原因: {}", account, e.getMessage());
                 skinStatusService.markFailed(account, e.userMessage);
-                MailUtil.sendSkinUploadFailedAsync(email, account, e.userMessage);
             } catch (Exception e) {
                 log.error("皮肤异步处理异常，用户: {}", account, e);
                 skinStatusService.markFailed(account, "服务器处理异常，请稍后重试或联系管理员");
-                MailUtil.sendSkinUploadFailedAsync(email, account, "服务器处理异常，请稍后重试或联系管理员");
             }
         });
     }
@@ -256,17 +283,23 @@ public class UploadSkinServiceImpl implements LifecycleBean {
         throw new TimeoutException("等待 MineSkin 处理超时");
     }
 
-    private void writeSkinWithDeadlockRetry(String account, UUID mcUuid, UUID skinUuid, byte[] skinData,
-                                            byte[] avatarSheet, List<GameProfile.Property> properties) {
+    /**
+     * 写衣柜：撞唯一键说明同账号已有同文件或同纹理，转成用户可读的失败原因
+     */
+    private long writeLibraryWithRetry(String account, UUID mcUuid, UUID skinUuid, String fileHash, String variant,
+                                       byte[] skinData, byte[] avatarSheet,
+                                       List<GameProfile.Property> properties, boolean applyNow) {
         int attempt = 0;
         while (true) {
             attempt++;
             try {
-                skinPersistenceService.writeSkinAndAccount(account, mcUuid, skinUuid, skinData, avatarSheet, properties);
-                return;
+                return skinPersistenceService.addLibraryItem(account, mcUuid, skinUuid, fileHash, variant,
+                        skinData, avatarSheet, properties, applyNow);
             } catch (RuntimeException e) {
+                if (SkinPersistenceService.isDuplicateKey(e))
+                    throw new SkinProcessException("该皮肤已在衣柜中", e);
                 if (!isDeadlock(e) || attempt >= DB_MAX_ATTEMPTS) throw e;
-                log.warn("皮肤写库死锁，重试 {}/{}，用户: {}", attempt, DB_MAX_ATTEMPTS, account);
+                log.warn("衣柜写库死锁，重试 {}/{}，用户: {}", attempt, DB_MAX_ATTEMPTS, account);
                 sleepBeforeRetry(attempt);
             }
         }
@@ -293,6 +326,28 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             log.warn("皮肤图片解析失败: {}", e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * 文件字节的 SHA-256 十六进制，用于同账号查重
+     */
+    private static String sha256Hex(byte[] data) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(Character.forDigit((b >> 4) & 0xF, 16))
+                    .append(Character.forDigit(b & 0xF, 16));
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
+    }
+
+    /**
+     * 皮肤类型归一化为 CLASSIC / SLIM，缺省为 CLASSIC
+     */
+    private static String normalizeVariant(String variant) {
+        return variant != null && variant.equalsIgnoreCase("SLIM") ? "SLIM" : "CLASSIC";
     }
 
     private static void logMineSkinError(Throwable throwable) {
