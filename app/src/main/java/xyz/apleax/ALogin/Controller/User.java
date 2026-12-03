@@ -12,7 +12,6 @@ import org.noear.solon.core.handle.UploadedFile;
 import org.noear.solon.data.annotation.Transaction;
 import org.noear.solon.validation.annotation.Valid;
 import org.noear.solon.validation.annotation.Validated;
-import xyz.apleax.ALogin.Config.AvatarConfig;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.POJO.GameProfile;
@@ -26,6 +25,8 @@ import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 import xyz.apleax.ALogin.VO.UserInfoVO;
+
+import java.util.Arrays;
 
 /**
  * 用户管理
@@ -167,9 +168,17 @@ public class User {
      * 输出 PNG；{@code png} 为空时用占位头像兜底
      */
     private static void writeImage(Context ctx, byte[] png, int side) throws Throwable {
+        byte[] body = png == null ? AvatarRenderer.placeholder(side) : png;
+        // ETag 取内容摘要：切换皮肤后同一 URL 的 ETag 会变，浏览器必须拿新图，不会再挂 600 秒旧缓存
+        String etag = "\"" + Integer.toHexString(Arrays.hashCode(body)) + "\"";
+        ctx.headerSet("ETag", etag);
+        ctx.headerSet("Cache-Control", "public, max-age=0, must-revalidate");
+        if (etag.equals(ctx.header("If-None-Match"))) {
+            ctx.status(304);
+            return;
+        }
         ctx.contentType("image/png");
-        ctx.headerSet("Cache-Control", "public, max-age=" + AvatarConfig.cacheSeconds());
-        ctx.output(png == null ? AvatarRenderer.placeholder(side) : png);
+        ctx.output(body);
     }
 
     private static void badRequest(Context ctx, ErrorCode code) throws Throwable {

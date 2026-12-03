@@ -26,10 +26,10 @@ public final class AvatarCacheKeys {
     }
 
     /**
-     * 拼一个衣柜预览缓存键
+     * 拼一个衣柜预览缓存键；键里带账号，避免不同账号拿到同一条目的缓存
      */
-    public static String ofLibrary(long itemId, int size, boolean overlay) {
-        return LIBRARY_PREFIX + itemId + "|" + size + "|" + overlay;
+    public static String ofLibrary(String account, long itemId, int size, boolean overlay) {
+        return LIBRARY_PREFIX + itemId + "|" + size + "|" + overlay + "|" + account;
     }
 
     /**

@@ -125,10 +125,16 @@ public class SkinPersistenceService {
      */
     public static boolean isDuplicateKey(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause())
-            if (c instanceof SQLException sqlEx) {
-                String state = sqlEx.getSQLState();
-                if (state != null && state.startsWith("23")) return true;
-            }
+            if (c instanceof SQLException sqlEx && isDuplicateEntry(sqlEx)) return true;
         return false;
+    }
+
+    /**
+     * 只认重复键；外键、非空等其它完整性错误不当作重复
+     */
+    private static boolean isDuplicateEntry(SQLException e) {
+        if (e.getErrorCode() == 1062) return true;
+        String message = e.getMessage();
+        return "23000".equals(e.getSQLState()) && message != null && message.contains("Duplicate entry");
     }
 }

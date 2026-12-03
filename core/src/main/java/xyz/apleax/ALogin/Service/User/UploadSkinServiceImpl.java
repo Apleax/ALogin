@@ -149,7 +149,12 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             log.warn("皮肤文件超过大小上限，用户: {}，size={} bytes", account, skinData.length);
             throw ApiException.of(ErrorCode.SKIN_TOO_LARGE);
         }
-        if (!isValidSkinDimension(skinData)) {
+        int[] dimensions = readSkinDimensions(skinData);
+        if (dimensions == null) {
+            log.warn("皮肤文件不是可解析的图片，用户: {}", account);
+            throw ApiException.of(ErrorCode.SKIN_TYPE_UNSUPPORTED);
+        }
+        if (dimensions[0] != SKIN_WIDTH || dimensions[1] != SKIN_HEIGHT_MODERN) {
             log.warn("皮肤尺寸不合法，用户: {}", account);
             throw ApiException.of(ErrorCode.SKIN_DIMENSION_INVALID);
         }
@@ -167,8 +172,14 @@ public class UploadSkinServiceImpl implements LifecycleBean {
         if (!skinStatusService.tryBegin(account))
             throw ApiException.of(ErrorCode.SKIN_UPLOAD_IN_PROGRESS);
 
-        processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(),
-                variant, fileHash, skinData);
+        try {
+            processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(),
+                    variant, fileHash, skinData);
+        } catch (RuntimeException e) {
+            // 提交失败要把抢占标记复位，否则账号会被 409009 锁住
+            skinStatusService.markFailed(account, "服务器繁忙，请稍后重试");
+            throw e;
+        }
         return true;
     }
 
@@ -308,23 +319,21 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     /**
      * 只读图片头判断是否为 Minecraft 官方支持的皮肤尺寸（64x64）
      */
-    private static boolean isValidSkinDimension(byte[] skinData) {
+    private static int[] readSkinDimensions(byte[] skinData) {
         try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(skinData))) {
-            if (iis == null) return false;
+            if (iis == null) return null;
             Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
-            if (!readers.hasNext()) return false;
+            if (!readers.hasNext()) return null;
             ImageReader reader = readers.next();
             try {
                 reader.setInput(iis, true, true);
-                int w = reader.getWidth(0);
-                int h = reader.getHeight(0);
-                return w == SKIN_WIDTH && h == SKIN_HEIGHT_MODERN;
+                return new int[]{reader.getWidth(0), reader.getHeight(0)};
             } finally {
                 reader.dispose();
             }
         } catch (IOException e) {
             log.warn("皮肤图片解析失败: {}", e.getMessage());
-            return false;
+            return null;
         }
     }
 

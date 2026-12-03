@@ -15,7 +15,7 @@ public enum ErrorCode {
     NICKNAME_INVALID(400008, "用户名只能包含英文字母、数字和下划线，长度需为3-16个字符"),
     AVATAR_UUID_MISSING(400009, "uuid 不能为空"),
     AVATAR_UUID_INVALID(400010, "uuid 格式非法"),
-    AVATAR_SIZE_INVALID(400011, "size 必须是 1-512 的整数"),
+    AVATAR_SIZE_INVALID(400011, "size 必须是整数"),
     AVATAR_OVERLAY_INVALID(400012, "overlay 只支持 true 或 false"),
     LOGIN_TYPE_MISSING(400013, "登录类型缺失"),
     LOGIN_TYPE_UNSUPPORTED(400014, "暂不支持该登录方式"),

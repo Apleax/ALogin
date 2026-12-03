@@ -23,6 +23,8 @@ import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 皮肤衣柜：列表、切换、删除与预览
@@ -45,6 +47,10 @@ public class SkinLibraryServiceImpl {
     private final AvatarDefaultProvider defaultProvider;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final Cache<@NotNull String, byte[]> renderCache;
+    /**
+     * 按账号串行化切换与删除，避免两者并发时删掉刚被设为在用的条目
+     */
+    private final ConcurrentHashMap<String, ReentrantLock> accountLocks = new ConcurrentHashMap<>();
 
     public SkinLibraryServiceImpl(@Ds("DataBase") ISkinLibraryService skinLibraryService,
                                   @Ds("DataBase") ISkinService skinService,
@@ -89,15 +95,21 @@ public class SkinLibraryServiceImpl {
      */
     public boolean useSkinLibraryItem(Long id) {
         String account = currentAccount();
-        SkinLibraryPO item = requireOwned(account, id);
-        AccountPO accountPO = accountCache.get(account);
-        if (accountPO == null || accountPO.getMcUuid() == null)
-            throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
-        skinPersistenceService.writeSkinAndAccount(account, accountPO.getMcUuid(), item.getSkinUuid(),
-                item.getSkinImg(), item.getAvatar(), item.getProperties());
-        accountCache.invalidate(account);
-        avatarService.invalidate(accountPO.getMcUuid());
-        return true;
+        ReentrantLock lock = lockFor(account);
+        lock.lock();
+        try {
+            SkinLibraryPO item = requireOwned(account, id);
+            AccountPO accountPO = accountCache.get(account);
+            if (accountPO == null || accountPO.getMcUuid() == null)
+                throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
+            skinPersistenceService.writeSkinAndAccount(account, accountPO.getMcUuid(), item.getSkinUuid(),
+                    item.getSkinImg(), item.getAvatar(), item.getProperties());
+            accountCache.invalidate(account);
+            avatarService.invalidate(accountPO.getMcUuid());
+            return true;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -105,14 +117,27 @@ public class SkinLibraryServiceImpl {
      */
     public boolean deleteSkinLibraryItem(Long id) {
         String account = currentAccount();
-        SkinLibraryPO item = requireOwned(account, id);
-        UUID activeSkinUuid = activeSkinUuid(account);
-        if (activeSkinUuid != null && activeSkinUuid.equals(item.getSkinUuid()))
-            throw ApiException.of(ErrorCode.SKIN_LIBRARY_IN_USE);
-        if (!skinLibraryService.removeById(id))
-            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
-        AvatarCacheKeys.invalidateLibrary(renderCache, id);
-        return true;
+        ReentrantLock lock = lockFor(account);
+        lock.lock();
+        try {
+            SkinLibraryPO item = requireOwned(account, id);
+            UUID activeSkinUuid = activeSkinUuid(account);
+            if (activeSkinUuid != null && activeSkinUuid.equals(item.getSkinUuid()))
+                throw ApiException.of(ErrorCode.SKIN_LIBRARY_IN_USE);
+            if (!skinLibraryService.removeById(id))
+                throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+            AvatarCacheKeys.invalidateLibrary(renderCache, id);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 取账号对应的锁
+     */
+    private ReentrantLock lockFor(String account) {
+        return accountLocks.computeIfAbsent(account, key -> new ReentrantLock());
     }
 
     /**
@@ -121,7 +146,7 @@ public class SkinLibraryServiceImpl {
     public byte[] skinAvatarItem(Long id, int size, boolean overlay) {
         String account = currentAccount();
         int side = AvatarRenderer.clampSize(size);
-        String cacheKey = AvatarCacheKeys.ofLibrary(id, side, overlay);
+        String cacheKey = AvatarCacheKeys.ofLibrary(account, id, side, overlay);
         byte[] cached = renderCache.getIfPresent(cacheKey);
         if (cached != null) return cached;
 
@@ -133,7 +158,8 @@ public class SkinLibraryServiceImpl {
         byte[] sheet = item.getAvatar() != null ? item.getAvatar()
                 : AvatarRenderer.buildSheet(item.getSkinImg());
         byte[] png = AvatarRenderer.render(sheet, side, overlay);
-        if (png == null) png = defaultProvider.load(side);
+        // 兜底图不进缓存，否则脏图会一直挂在条目上
+        if (png == null) return defaultProvider.load(side);
         renderCache.put(cacheKey, png);
         return png;
     }
