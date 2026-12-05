@@ -40,6 +40,7 @@ public class SkinLibraryServiceImpl {
      */
     public static final int LIBRARY_LIMIT = 5;
     private static final String PREVIEW_PATH = "/api/web/user/SkinAvatar";
+    private static final String DOWNLOAD_PATH = "/api/web/user/SkinDownload";
 
     private final ISkinLibraryService skinLibraryService;
     private final ISkinService skinService;
@@ -86,7 +87,8 @@ public class SkinLibraryServiceImpl {
             if (active) activeId = String.valueOf(row.getId());
             items.add(new SkinLibraryVO.Item(String.valueOf(row.getId()), active, String.valueOf(row.getSkinUuid()),
                     row.getCreatedAt() == null ? 0L : row.getCreatedAt(),
-                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128"));
+                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128",
+                    DOWNLOAD_PATH + "?id=" + row.getId()));
         }
         return new SkinLibraryVO(LIBRARY_LIMIT, activeId, items);
     }
