@@ -18,6 +18,7 @@ import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 import xyz.apleax.ALogin.Util.AvatarCacheKeys;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
+import xyz.apleax.ALogin.VO.SkinDownloadVO;
 import xyz.apleax.ALogin.VO.SkinLibraryVO;
 
 import java.util.ArrayList;
@@ -162,6 +163,25 @@ public class SkinLibraryServiceImpl {
         if (png == null) return defaultProvider.load(side);
         renderCache.put(cacheKey, png);
         return png;
+    }
+
+    /**
+     * 下载衣柜条目的原始皮肤
+     *
+     * @param id 衣柜条目 id
+     */
+    public SkinDownloadVO skinDownloadItem(Long id) {
+        String account = currentAccount();
+        if (id == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        SkinLibraryPO item = skinLibraryService.getOne(new LambdaQueryWrapper<SkinLibraryPO>()
+                .select(SkinLibraryPO::getId, SkinLibraryPO::getSkinUuid,
+                        SkinLibraryPO::getSkinImg, SkinLibraryPO::getVariant)
+                .eq(SkinLibraryPO::getId, id)
+                .eq(SkinLibraryPO::getAccount, account));
+        if (item == null || item.getSkinImg() == null || item.getSkinImg().length == 0)
+            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        return new SkinDownloadVO(item.getSkinImg(), item.getVariant(),
+                "skin-" + item.getSkinUuid() + ".png");
     }
 
     /**

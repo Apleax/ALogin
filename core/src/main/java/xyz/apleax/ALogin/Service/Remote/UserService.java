@@ -3,6 +3,7 @@ package xyz.apleax.ALogin.Service.Remote;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.core.handle.UploadedFile;
 import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.VO.SkinDownloadVO;
 import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
@@ -60,6 +61,13 @@ public interface UserService {
      * @param overlay 是否叠加帽子层
      */
     byte[] skinAvatarItem(Long id, int size, boolean overlay);
+
+    /**
+     * 下载衣柜条目的原始皮肤
+     *
+     * @param id 衣柜条目 id
+     */
+    SkinDownloadVO skinDownloadItem(Long id);
 
     /**
      * 修改昵称
