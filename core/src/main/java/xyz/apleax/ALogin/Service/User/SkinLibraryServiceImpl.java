@@ -18,6 +18,7 @@ import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 import xyz.apleax.ALogin.Util.AvatarCacheKeys;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
+import xyz.apleax.ALogin.VO.SkinDownloadVO;
 import xyz.apleax.ALogin.VO.SkinLibraryVO;
 
 import java.util.ArrayList;
@@ -39,6 +40,7 @@ public class SkinLibraryServiceImpl {
      */
     public static final int LIBRARY_LIMIT = 5;
     private static final String PREVIEW_PATH = "/api/web/user/SkinAvatar";
+    private static final String DOWNLOAD_PATH = "/api/web/user/SkinDownload";
 
     private final ISkinLibraryService skinLibraryService;
     private final ISkinService skinService;
@@ -85,7 +87,8 @@ public class SkinLibraryServiceImpl {
             if (active) activeId = String.valueOf(row.getId());
             items.add(new SkinLibraryVO.Item(String.valueOf(row.getId()), active, String.valueOf(row.getSkinUuid()),
                     row.getCreatedAt() == null ? 0L : row.getCreatedAt(),
-                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128"));
+                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128",
+                    DOWNLOAD_PATH + "?id=" + row.getId()));
         }
         return new SkinLibraryVO(LIBRARY_LIMIT, activeId, items);
     }
@@ -162,6 +165,25 @@ public class SkinLibraryServiceImpl {
         if (png == null) return defaultProvider.load(side);
         renderCache.put(cacheKey, png);
         return png;
+    }
+
+    /**
+     * 下载衣柜条目的原始皮肤
+     *
+     * @param id 衣柜条目 id
+     */
+    public SkinDownloadVO skinDownloadItem(Long id) {
+        String account = currentAccount();
+        if (id == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        SkinLibraryPO item = skinLibraryService.getOne(new LambdaQueryWrapper<SkinLibraryPO>()
+                .select(SkinLibraryPO::getId, SkinLibraryPO::getSkinUuid,
+                        SkinLibraryPO::getSkinImg, SkinLibraryPO::getVariant)
+                .eq(SkinLibraryPO::getId, id)
+                .eq(SkinLibraryPO::getAccount, account));
+        if (item == null || item.getSkinImg() == null || item.getSkinImg().length == 0)
+            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        return new SkinDownloadVO(item.getSkinImg(), item.getVariant(),
+                "skin-" + item.getSkinUuid() + ".png");
     }
 
     /**

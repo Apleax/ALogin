@@ -21,6 +21,7 @@ import xyz.apleax.ALogin.Util.ApiResults;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 import xyz.apleax.ALogin.Util.ErrorUtils;
 import xyz.apleax.ALogin.VO.AutoLoginVO;
+import xyz.apleax.ALogin.VO.SkinDownloadVO;
 import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import xyz.apleax.ALogin.VO.SkinStatusVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
@@ -125,6 +126,29 @@ public class User {
         if (withOverlay == null) return;
         byte[] png = userService.skinAvatarItem(itemId, side, withOverlay);
         writeImage(ctx, png, side);
+    }
+
+    @Mapping(path = "/SkinDownload", method = MethodType.GET,
+            name = "下载衣柜皮肤",
+            description = "下载自己衣柜里的 64×64 原始皮肤 PNG；需登录，只能下载自己的条目")
+    public void SkinDownload(String id, Context ctx) throws Throwable {
+        Long itemId = parseItemId(id);
+        SkinDownloadVO skin = userService.skinDownloadItem(itemId);
+        byte[] body = skin.png();
+        // ETag 取内容摘要，重复下载时返回 304
+        String etag = "\"" + Integer.toHexString(Arrays.hashCode(body)) + "\"";
+        ctx.headerSet("ETag", etag);
+        ctx.headerSet("Cache-Control", "public, max-age=0, must-revalidate");
+        if (skin.variant() != null && !skin.variant().isBlank())
+            ctx.headerSet("X-Skin-Variant", skin.variant());
+        if (etag.equals(ctx.header("If-None-Match"))) {
+            ctx.status(304);
+            return;
+        }
+        ctx.contentType("image/png");
+        ctx.headerSet("Content-Disposition",
+                "attachment; filename=\"" + skin.fileName() + "\"");
+        ctx.output(body);
     }
 
     /**
