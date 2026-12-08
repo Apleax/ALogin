@@ -10,6 +10,7 @@ import org.noear.solon.annotation.Condition;
 import org.noear.solon.annotation.Managed;
 import xyz.apleax.ALogin.MinestomServerInit;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
+import xyz.apleax.ALogin.Util.BedrockPlayerRegistry;
 
 import java.util.Optional;
 
@@ -23,11 +24,14 @@ import java.util.Optional;
 public class PlayerDisconnectEventListener implements EventListener<@NotNull PlayerDisconnectEvent> {
     private final InstanceManager instanceManager;
     private final PremiumAssertionService assertionService;
+    private final BedrockPlayerRegistry bedrockPlayerRegistry;
 
     public PlayerDisconnectEventListener(InstanceManager instanceManager,
-                                         PremiumAssertionService assertionService) {
+                                         PremiumAssertionService assertionService,
+                                         BedrockPlayerRegistry bedrockPlayerRegistry) {
         this.instanceManager = instanceManager;
         this.assertionService = assertionService;
+        this.bedrockPlayerRegistry = bedrockPlayerRegistry;
     }
 
     @Override
@@ -37,6 +41,7 @@ public class PlayerDisconnectEventListener implements EventListener<@NotNull Pla
 
     @Override
     public @NotNull Result run(@NotNull PlayerDisconnectEvent event) {
+        bedrockPlayerRegistry.remove(event.getPlayer().getUuid());
         Optional.ofNullable(instanceManager.getInstance(
                         MinestomServerInit.playerInstanceMap
                                 .get(event.getPlayer().getUuid())))

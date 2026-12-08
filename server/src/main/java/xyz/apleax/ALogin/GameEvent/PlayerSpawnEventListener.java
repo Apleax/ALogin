@@ -28,6 +28,7 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
+import xyz.apleax.ALogin.Util.BedrockPlayerRegistry;
 
 import java.time.Duration;
 import java.util.Map;
@@ -52,6 +53,10 @@ public class PlayerSpawnEventListener implements EventListener<@NotNull PlayerSp
      * 兜底链接的重复发送间隔（首次可发时立即发，之后按此间隔重复）
      */
     private static final long FALLBACK_LINK_INTERVAL_MILLIS = 10_000L;
+    /**
+     * 基岩版标记检测窗（毫秒）：首条登录提示延迟到窗口结束
+     */
+    private static final long BEDROCK_DETECT_GRACE_MILLIS = 2_000L;
 
     /**
      * 正版自动登录执行器：Dami 同步分发会执行数据库操作，不能在 tick 线程上跑
@@ -61,13 +66,16 @@ public class PlayerSpawnEventListener implements EventListener<@NotNull PlayerSp
     private final PremiumAssertionService assertionService;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final UserConfigServiceImpl userConfigService;
+    private final BedrockPlayerRegistry bedrockPlayerRegistry;
 
     public PlayerSpawnEventListener(PremiumAssertionService assertionService,
                                     @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
-                                    UserConfigServiceImpl userConfigService) {
+                                    UserConfigServiceImpl userConfigService,
+                                    BedrockPlayerRegistry bedrockPlayerRegistry) {
         this.assertionService = assertionService;
         this.accountIndexCache = accountIndexCache;
         this.userConfigService = userConfigService;
+        this.bedrockPlayerRegistry = bedrockPlayerRegistry;
     }
 
     @Override
@@ -94,7 +102,7 @@ public class PlayerSpawnEventListener implements EventListener<@NotNull PlayerSp
                 Component.text("无法打开网页或使用基岩版时可使用指令: /l [邮箱] [密码登录]", TextColor.color(152, 251, 152)).appendNewline()
         ).build();
 
-        AtomicLong linkVisibleAt = new AtomicLong(0L);
+        AtomicLong linkVisibleAt = new AtomicLong(System.currentTimeMillis() + BEDROCK_DETECT_GRACE_MILLIS);
         AtomicLong nextLinkAt = new AtomicLong(0L);
         if (assertionService.get(player.getUuid()) != null) {
             linkVisibleAt.set(System.currentTimeMillis() + AUTO_LOGIN_LINK_DELAY_MILLIS);
@@ -115,6 +123,11 @@ public class PlayerSpawnEventListener implements EventListener<@NotNull PlayerSp
             // 玩家已经进服（transfer 后客户端断开）或已掉线：提示与 5 分钟踢人计时都不再需要，
             // 任务由全局定时器驱动、不随实体销毁自动停止，必须自己收尾
             if (!player.isOnline()) return TaskSchedule.stop();
+            // 已标记为基岩版：不再发送网页登录链接与 /l 提示
+            if (bedrockPlayerRegistry.contains(player.getUuid())) {
+                log.debug("Bedrock player detected, suppress login tips, player={}", player.getUuid());
+                return TaskSchedule.stop();
+            }
             long now = System.currentTimeMillis();
             if (now >= linkVisibleAt.get() && now >= nextLinkAt.get()) {
                 player.sendMessage(linkComponent);
@@ -123,7 +136,7 @@ public class PlayerSpawnEventListener implements EventListener<@NotNull PlayerSp
             return TaskSchedule.seconds(1);
         });
         scheduler.scheduleTask(() -> {
-            player.kick(Component.text("您已超过5分钟未登录"));
+            player.kick(Component.text("您已超过 5 分钟未登录，请重新连接服务器"));
             tips.cancel();
             return TaskSchedule.stop();
         }, TaskSchedule.duration(Duration.ofMinutes(5)));

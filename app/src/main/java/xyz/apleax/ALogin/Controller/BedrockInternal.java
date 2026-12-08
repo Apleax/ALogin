@@ -16,6 +16,8 @@ import xyz.apleax.ALogin.Service.Remote.BedrockService;
 import xyz.apleax.ALogin.Util.ApiResults;
 import xyz.apleax.ALogin.VO.BedrockAutoLoginVO;
 import xyz.apleax.ALogin.VO.BedrockBindVO;
+import xyz.apleax.ALogin.VO.BedrockConsumeHandoffVO;
+import xyz.apleax.ALogin.VO.BedrockHandoffVO;
 
 /**
  * 基岩版相关的内部接口（供 Geyser 扩展调用，密钥即 Premium.assertion.secret）
@@ -49,5 +51,23 @@ public class BedrockInternal {
         if (body == null) throw ApiException.of(ErrorCode.BODY_MISSING);
         bedrockService.bind(context.header(KEY_HEADER), body.getToken(), body.getXuid(), body.getName());
         return ApiResults.ok(true);
+    }
+
+    @SaIgnore
+    @Mapping(path = "/Handoff", method = MethodType.POST,
+            name = "基岩版登录交接签发", description = "校验登录令牌后按 serverId+XUID 签发一次性票据，供游戏侧 Geyser 消费")
+    public Result<Boolean> Handoff(@Validated BedrockHandoffVO body, Context context) {
+        if (body == null) throw ApiException.of(ErrorCode.BODY_MISSING);
+        return ApiResults.ok(bedrockService.handoff(context.header(KEY_HEADER),
+                body.getXuid(), body.getToken(), body.getServerId()));
+    }
+
+    @SaIgnore
+    @Mapping(path = "/ConsumeHandoff", method = MethodType.POST,
+            name = "基岩版登录交接消费", description = "原子取出并删除票据，返回可写入进服 cookie 的 sa-token")
+    public Result<String> ConsumeHandoff(@Validated BedrockConsumeHandoffVO body, Context context) {
+        if (body == null) throw ApiException.of(ErrorCode.BODY_MISSING);
+        return ApiResults.ok(bedrockService.consumeHandoff(context.header(KEY_HEADER),
+                body.getXuid(), body.getServerId()));
     }
 }

@@ -118,6 +118,14 @@ Premium:
     # 断言时间戳允许的时钟偏移（秒）
     clock-skew-seconds: 120
 
+# 基岩版登录交接票据（登录侧 Geyser 签发、游戏侧 Geyser 一次性消费，只放内存）
+Bedrock:
+  handoff:
+    # 票据有效期（秒），过期后消费返回 404012
+    ttl-seconds: 60
+    # 同时存在的票据上限，超出按写入顺序淘汰
+    max-size: 3000
+
 # ===== 服务器代理接入 =====
 # Paper / Velocity 服务端代理经 WebSocket 上报玩家数、TPS、MSPT
 agent:

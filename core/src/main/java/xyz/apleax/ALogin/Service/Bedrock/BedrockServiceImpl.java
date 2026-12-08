@@ -2,6 +2,7 @@ package xyz.apleax.ALogin.Service.Bedrock;
 
 import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
@@ -16,14 +17,16 @@ import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
+import xyz.apleax.ALogin.POJO.Handoff;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
 
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
- * 基岩版（XUID）免密登录与绑定
+ * 基岩版（XUID）免密登录、绑定与登录交接
  *
  * @author Apleax
  */
@@ -31,22 +34,30 @@ import java.util.Objects;
 @Managed
 @DamiTopic("bedrock")
 public class BedrockServiceImpl {
+    /**
+     * 服务器标识：与 {@code BedrockHandoffVO}/{@code BedrockConsumeHandoffVO} 的 @Pattern 保持一致
+     */
+    private static final Pattern SERVER_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,32}$");
+
     private final PremiumAssertionService assertionService;
     private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final UserConfigServiceImpl userConfigService;
+    private final Cache<@NotNull String, Handoff> handoffCache;
 
     public BedrockServiceImpl(PremiumAssertionService assertionService,
                               @Ds("DataBase") IAccountService accountService,
                               @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                               @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
-                              UserConfigServiceImpl userConfigService) {
+                              UserConfigServiceImpl userConfigService,
+                              @Inject("HandoffCache") Cache<@NotNull String, Handoff> handoffCache) {
         this.assertionService = assertionService;
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.userConfigService = userConfigService;
+        this.handoffCache = handoffCache;
     }
 
     /**
@@ -115,6 +126,44 @@ public class BedrockServiceImpl {
     }
 
     /**
+     * 签发登录交接票据：按 serverId+xuid 覆盖保存（最新登录优先），供游戏侧 Geyser 一次性消费
+     *
+     * @param key      共享密钥（须与 Premium.assertion.secret 一致）
+     * @param xuid     Xbox 账号的 XUID
+     * @param token    登录侧拿到的 sa-token
+     * @param serverId 服务器标识（须与游戏侧配置一致）
+     */
+    public boolean handoff(String key, String xuid, String token, String serverId) {
+        if (!assertionService.matchesSharedKey(key)) throw ApiException.of(ErrorCode.CLIENT_KEY_MISMATCH);
+        if (!isValidXuid(xuid)) throw ApiException.of(ErrorCode.BEDROCK_XUID_INVALID);
+        if (!isValidServerId(serverId)) throw ApiException.of(ErrorCode.BEDROCK_HANDOFF_SERVER_INVALID);
+        Object loginId = token == null || token.isBlank() ? null : StpUtil.getLoginIdByToken(token);
+        if (loginId == null) throw ApiException.of(ErrorCode.BEDROCK_HANDOFF_TOKEN_INVALID);
+        String account = loginId.toString();
+        handoffCache.put(handoffKey(serverId, xuid), new Handoff(token, account, System.currentTimeMillis()));
+        log.info("基岩版登录交接已签发，xuid={}, serverId={}, account={}", xuid, serverId, account);
+        return true;
+    }
+
+    /**
+     * 消费登录交接票据：取出即删除（并发下只有一次成功），重复消费与过期同样视为不存在
+     *
+     * @param key      共享密钥（须与 Premium.assertion.secret 一致）
+     * @param xuid     Xbox 账号的 XUID
+     * @param serverId 服务器标识（须与登录侧配置一致）
+     * @return 签发时保存的 sa-token
+     */
+    public String consumeHandoff(String key, String xuid, String serverId) {
+        if (!assertionService.matchesSharedKey(key)) throw ApiException.of(ErrorCode.CLIENT_KEY_MISMATCH);
+        if (!isValidXuid(xuid)) throw ApiException.of(ErrorCode.BEDROCK_XUID_INVALID);
+        if (!isValidServerId(serverId)) throw ApiException.of(ErrorCode.BEDROCK_HANDOFF_SERVER_INVALID);
+        Handoff handoff = handoffCache.asMap().remove(handoffKey(serverId, xuid));
+        if (handoff == null) throw ApiException.of(ErrorCode.BEDROCK_HANDOFF_NOT_FOUND);
+        log.info("基岩版登录交接已消费，xuid={}, serverId={}, account={}", xuid, serverId, handoff.account());
+        return handoff.token();
+    }
+
+    /**
      * 解除当前登录账号的基岩版绑定
      */
     public void unbindBedrock() {
@@ -165,5 +214,19 @@ public class BedrockServiceImpl {
     private static boolean isValidXuid(String xuid) {
         return xuid != null && !xuid.isBlank() && xuid.length() <= 32
                 && xuid.chars().allMatch(Character::isDigit);
+    }
+
+    /**
+     * 票据键：同一 serverId + xuid 只保留最新一次签发
+     */
+    private static String handoffKey(String serverId, String xuid) {
+        return serverId + ":" + xuid;
+    }
+
+    /**
+     * 服务器标识：与 VO 的 @Pattern 同规则（1-32 位字母、数字、点、下划线、短横线）
+     */
+    private static boolean isValidServerId(String serverId) {
+        return serverId != null && SERVER_ID_PATTERN.matcher(serverId).matches();
     }
 }

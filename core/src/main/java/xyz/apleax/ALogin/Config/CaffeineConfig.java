@@ -7,6 +7,7 @@ import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
+import org.noear.solon.Solon;
 import org.noear.solon.annotation.Configuration;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.bean.LifecycleBean;
@@ -14,6 +15,7 @@ import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
+import xyz.apleax.ALogin.POJO.Handoff;
 import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
@@ -163,6 +165,25 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .removalListener(CaffeineConfig::onRemoval)
                 .maximumSize(3_000)
                 .expireAfterWrite(Duration.ofMinutes(10))
+                .recordStats()
+                .build();
+    }
+
+    // 基岩版登录交接票据：key = serverId:xuid，登录侧 Geyser 签发、游戏侧 Geyser 一次性消费
+    @Managed(name = "HandoffCache", index = -100)
+    public Cache<@NotNull String, Handoff> HandoffCache() {
+        return handoffCache(Duration.ofSeconds(Solon.cfg().getLong("Bedrock.handoff.ttl-seconds", 60L)),
+                Solon.cfg().getLong("Bedrock.handoff.max-size", 3000L));
+    }
+
+    /**
+     * 票据缓存的构造入口：单独抽出来，单测可以用短 TTL 验证过期语义（生产走 {@link #HandoffCache()}）
+     */
+    static Cache<@NotNull String, Handoff> handoffCache(Duration ttl, long maxSize) {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(maxSize)
+                .expireAfterWrite(ttl)
                 .recordStats()
                 .build();
     }
