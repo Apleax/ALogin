@@ -80,6 +80,14 @@ public class UploadSkinServiceImpl implements LifecycleBean {
      * 写库死锁的最大尝试次数（含首次）
      */
     private static final int DB_MAX_ATTEMPTS = 3;
+    /**
+     * 皮肤类型：宽体
+     */
+    private static final String VARIANT_CLASSIC = "CLASSIC";
+    /**
+     * 皮肤类型：纤细
+     */
+    private static final String VARIANT_SLIM = "SLIM";
 
     /**
      * 皮肤异步处理执行器：每任务分配一虚拟线程
@@ -123,6 +131,13 @@ public class UploadSkinServiceImpl implements LifecycleBean {
         String extension = skin.getExtension();
         if (extension == null || !extension.equalsIgnoreCase("png"))
             throw ApiException.of(ErrorCode.SKIN_TYPE_UNSUPPORTED);
+
+        String normalizedVariant = normalizeVariant(variant);
+        if (!VARIANT_CLASSIC.equals(normalizedVariant) && !VARIANT_SLIM.equals(normalizedVariant)) {
+            skin.delete();
+            log.warn("皮肤类型非法，variant={}", variant);
+            throw ApiException.of(ErrorCode.SKIN_REQUEST_INVALID);
+        }
 
         String account = StpUtil.getLoginIdAsString();
         if (account == null) throw ApiException.of(ErrorCode.NOT_LOGIN);
@@ -174,7 +189,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
 
         try {
             processSkinAsync(account, accountPO.getMcUuid(), accountPO.getNickName(),
-                    variant, fileHash, skinData);
+                    normalizedVariant, fileHash, skinData);
         } catch (RuntimeException e) {
             // 提交失败要把抢占标记复位，否则账号会被 409009 锁住
             skinStatusService.markFailed(account, "服务器繁忙，请稍后重试");
@@ -209,7 +224,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                 boolean firstUpload = !skinService.exists(new LambdaQueryWrapper<SkinPO>()
                         .eq(SkinPO::getMcUuid, mcUuid));
                 long libraryId = writeLibraryWithRetry(account, mcUuid, skinUuid, fileHash,
-                        normalizeVariant(variant), skinData, avatarSheet, properties, firstUpload);
+                        variant, skinData, avatarSheet, properties, firstUpload);
 
                 accountCache.invalidate(account);
                 // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像
@@ -231,14 +246,13 @@ public class UploadSkinServiceImpl implements LifecycleBean {
      *
      * @param account  用户账号
      * @param nickName 玩家昵称
-     * @param variant  皮肤类型（宽体/纤细）
+     * @param variant  皮肤类型（已归一化的 CLASSIC / SLIM）
      * @param skinData 皮肤图片字节数组
      */
     private SkinInfo submitToMineSkin(String account, String nickName, String variant, byte[] skinData) {
         int attempt = 0;
-        Variant playerVariant = Variant.AUTO;
-        if (variant != null) if (variant.equalsIgnoreCase("SLIM")) playerVariant = Variant.SLIM;
-        else if (variant.equalsIgnoreCase("CLASSIC")) playerVariant = Variant.CLASSIC;
+        // 同步阶段已校验并归一化，这里只做枚举映射
+        Variant playerVariant = VARIANT_SLIM.equals(variant) ? Variant.SLIM : Variant.CLASSIC;
         while (true) {
             attempt++;
             try {
@@ -353,10 +367,10 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     }
 
     /**
-     * 皮肤类型归一化为 CLASSIC / SLIM，缺省为 CLASSIC
+     * 皮肤类型归一化：去空白并转大写，{@code null} 原样返回
      */
     private static String normalizeVariant(String variant) {
-        return variant != null && variant.equalsIgnoreCase("SLIM") ? "SLIM" : "CLASSIC";
+        return variant == null ? null : variant.trim().toUpperCase(Locale.ROOT);
     }
 
     private static void logMineSkinError(Throwable throwable) {

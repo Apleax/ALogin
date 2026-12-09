@@ -24,7 +24,6 @@ import xyz.apleax.ALogin.VO.SkinLibraryVO;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -39,6 +38,10 @@ public class SkinLibraryServiceImpl {
      * 衣柜上限（含正在使用的那一条）
      */
     public static final int LIBRARY_LIMIT = 5;
+    /**
+     * 按账号串行的锁分段数：同账号固定落同一把锁，账号再多也不会多占内存
+     */
+    private static final int ACCOUNT_LOCK_STRIPES = 64;
     private static final String PREVIEW_PATH = "/api/web/user/SkinAvatar";
     private static final String DOWNLOAD_PATH = "/api/web/user/SkinDownload";
 
@@ -52,7 +55,7 @@ public class SkinLibraryServiceImpl {
     /**
      * 按账号串行化切换与删除，避免两者并发时删掉刚被设为在用的条目
      */
-    private final ConcurrentHashMap<String, ReentrantLock> accountLocks = new ConcurrentHashMap<>();
+    private final ReentrantLock[] accountLocks = createAccountLocks();
 
     public SkinLibraryServiceImpl(@Ds("DataBase") ISkinLibraryService skinLibraryService,
                                   @Ds("DataBase") ISkinService skinService,
@@ -140,7 +143,13 @@ public class SkinLibraryServiceImpl {
      * 取账号对应的锁
      */
     private ReentrantLock lockFor(String account) {
-        return accountLocks.computeIfAbsent(account, key -> new ReentrantLock());
+        return accountLocks[Math.floorMod(account.hashCode(), ACCOUNT_LOCK_STRIPES)];
+    }
+
+    private static ReentrantLock[] createAccountLocks() {
+        ReentrantLock[] locks = new ReentrantLock[ACCOUNT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) locks[i] = new ReentrantLock();
+        return locks;
     }
 
     /**

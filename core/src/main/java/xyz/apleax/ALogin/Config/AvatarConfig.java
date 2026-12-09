@@ -23,11 +23,6 @@ public class AvatarConfig {
      */
     @Inject("${Avatar.fetch-timeout-ms:3000}")
     private static int fetchTimeoutMs;
-    /**
-     * 头像响应的浏览器缓存秒数
-     */
-    @Inject("${Avatar.cache-seconds:600}")
-    private static int cacheSeconds;
 
     /**
      * 默认头像来源，去空白；未配置返回空串
@@ -41,12 +36,5 @@ public class AvatarConfig {
      */
     public static int fetchTimeoutMs() {
         return fetchTimeoutMs > 0 ? fetchTimeoutMs : 3000;
-    }
-
-    /**
-     * 缓存秒数，负值回退 600s
-     */
-    public static int cacheSeconds() {
-        return cacheSeconds >= 0 ? cacheSeconds : 600;
     }
 }

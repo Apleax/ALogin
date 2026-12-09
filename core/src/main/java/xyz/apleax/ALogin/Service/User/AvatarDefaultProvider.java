@@ -1,5 +1,6 @@
 package xyz.apleax.ALogin.Service.User;
 
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
@@ -8,6 +9,7 @@ import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.util.ResourceUtil;
 import xyz.apleax.ALogin.Config.AvatarConfig;
+import xyz.apleax.ALogin.Config.CaffeineConfig;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 
 import java.awt.image.BufferedImage;
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>
  * 取图结果走 {@code AvatarDefaultCache}（在 {@code CaffeineConfig} 里声明）：加载失败返回 {@code null}，
  * Caffeine 不缓存 null，所以配置修好后下一次请求立即生效，且不会把失败结果缓存住。
+ * 缩放编码结果再按 {@code 来源|边长} 缓存一层，避免同一尺寸每次请求都重新编码。
  *
  * @author Apleax
  */
@@ -50,6 +53,10 @@ public class AvatarDefaultProvider {
             .build();
 
     private final LoadingCache<@NotNull String, BufferedImage> sourceCache;
+    /**
+     * 编码后的兜底头像：key = 来源|边长
+     */
+    private final Cache<@NotNull String, byte[]> pngCache = CaffeineConfig.avatarDefaultPngCache();
 
     public AvatarDefaultProvider(@Inject("AvatarDefaultCache") LoadingCache<@NotNull String, BufferedImage> sourceCache) {
         this.sourceCache = sourceCache;
@@ -61,9 +68,18 @@ public class AvatarDefaultProvider {
     public byte[] load(int size) {
         int side = AvatarRenderer.clampSize(size);
         String source = AvatarConfig.defaultSource();
-        if (source.isEmpty()) return AvatarRenderer.placeholder(side);
+        String cacheKey = source + "|" + side;
+        byte[] cached = pngCache.getIfPresent(cacheKey);
+        if (cached != null) return cached;
+        if (source.isEmpty()) {
+            byte[] placeholder = AvatarRenderer.placeholder(side);
+            if (placeholder != null) pngCache.put(cacheKey, placeholder);
+            return placeholder;
+        }
         BufferedImage image = sourceCache.get(source);
         byte[] png = AvatarRenderer.resizeSmooth(image, side);
+        // 取图/编码失败不缓存，配置修好后下一次请求立即生效
+        if (png != null) pngCache.put(cacheKey, png);
         return png != null ? png : AvatarRenderer.placeholder(side);
     }
 

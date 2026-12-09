@@ -54,7 +54,7 @@ public class UuidTypeHandler extends BaseTypeHandler<UUID> {
     }
 
     /**
-     * 解析 UUID；兼容引号与 32 位格式，非法值记日志并返回 null。
+     * 解析 UUID；兼容引号与 32 位格式，非法值记调试日志并返回 null。
      */
     public static UUID parse(String value) {
         if (value == null || value.isBlank()) return null;
@@ -65,7 +65,7 @@ public class UuidTypeHandler extends BaseTypeHandler<UUID> {
             uuid = uuid.substring(0, 8) + "-" + uuid.substring(8, 12) + "-" + uuid.substring(12, 16)
                     + "-" + uuid.substring(16, 20) + "-" + uuid.substring(20);
         if (!UUID_PATTERN.matcher(uuid).matches()) {
-            log.error("非法的 UUID 数据，已忽略: '{}'", value);
+            log.debug("非法的 UUID 数据，已忽略，length={}", value.length());
             return null;
         }
         return UUID.fromString(uuid);

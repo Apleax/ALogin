@@ -69,11 +69,11 @@ public final class AvatarRenderer {
     public static final int SKIN_WIDTH = 64;
     public static final int SKIN_HEIGHT = 64;
     /**
-     * 输出边长取值范围与默认值（Crafatar 头像参数 size 为 1-512）
+     * 输出边长取值范围与默认值（Crafatar 头像参数 size 为 1-512；缺省取 128，与前端头像、衣柜预览一致）
      */
     public static final int MIN_SIZE = 1;
     public static final int MAX_SIZE = 512;
-    public static final int DEFAULT_SIZE = 8;
+    public static final int DEFAULT_SIZE = 128;
 
     /**
      * MCCAG-v3 的基准：外层 16×41 = 656、内层 16×37.5 = 600、内层相对外层左上内缩 200-175 = 25

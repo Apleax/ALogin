@@ -43,6 +43,10 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
      * 头像渲染缓存的总字节上限
      */
     private static final long AVATAR_RENDER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
+    /**
+     * 头像未命中负缓存存活时间
+     */
+    private static final Duration AVATAR_MISS_CACHE_TTL = Duration.ofMinutes(1);
 
     private static void onRemoval(Object key, Object value, RemovalCause cause) {
         log.debug(CACHE_REMOVED_SIMPLE, key, cause);
@@ -146,7 +150,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .build(AvatarDefaultProvider::resolve);
     }
 
-    // 头像渲染结果缓存：key = mcUuid|size|overlay，按总字节数限额
+    // 头像渲染结果缓存：key = mcUuid|版本|size|overlay，按总字节数限额
     @Managed(name = "AvatarRenderCache", index = -100)
     public Cache<@NotNull String, byte[]> AvatarRenderCache() {
         return Caffeine.newBuilder()
@@ -154,6 +158,29 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .maximumWeight(AVATAR_RENDER_CACHE_MAX_BYTES)
                 .weigher((String key, byte[] png) -> png.length)
                 .expireAfterAccess(Duration.ofMinutes(30))
+                .recordStats()
+                .build();
+    }
+
+    /**
+     * 默认头像按边长编码后的 PNG 缓存：key = 来源|边长；由 {@code AvatarDefaultProvider} 自持
+     */
+    public static Cache<@NotNull String, byte[]> avatarDefaultPngCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(16)
+                .recordStats()
+                .build();
+    }
+
+    /**
+     * 头像未命中负缓存：key = mcUuid|版本，值为标记；由 {@code AvatarServiceImpl} 自持，短 TTL 避免脏标记
+     */
+    public static Cache<@NotNull String, Boolean> avatarMissCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(10_000)
+                .expireAfterWrite(AVATAR_MISS_CACHE_TTL)
                 .recordStats()
                 .build();
     }

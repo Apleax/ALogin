@@ -40,6 +40,15 @@ import java.util.Arrays;
 @AllArgsConstructor
 @Mapping(path = "/api/web/user")
 public class User {
+    /**
+     * 公开可缓存的图片响应：ETag 校验，命中即 304
+     */
+    private static final String PUBLIC_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+    /**
+     * 登录态私有图片响应：只允许浏览器私有缓存
+     */
+    private static final String PRIVATE_CACHE_CONTROL = "private, max-age=0, must-revalidate";
+
     private final UserService userService;
 
     @Mapping(path = "/GetUserInfo", method = MethodType.GET,
@@ -95,7 +104,7 @@ public class User {
         Boolean withOverlay = parseOverlay(ctx, overlay);
         if (withOverlay == null) return;
         byte[] png = userService.avatar(uuid, side, withOverlay);
-        writeImage(ctx, png, side);
+        writeImage(ctx, png, side, PUBLIC_CACHE_CONTROL);
     }
 
     @Mapping(path = "/SkinLibrary", method = MethodType.GET,
@@ -125,7 +134,7 @@ public class User {
         Boolean withOverlay = parseOverlay(ctx, overlay);
         if (withOverlay == null) return;
         byte[] png = userService.skinAvatarItem(itemId, side, withOverlay);
-        writeImage(ctx, png, side);
+        writeImage(ctx, png, side, PRIVATE_CACHE_CONTROL);
     }
 
     @Mapping(path = "/SkinDownload", method = MethodType.GET,
@@ -138,7 +147,7 @@ public class User {
         // ETag 取内容摘要，重复下载时返回 304
         String etag = "\"" + Integer.toHexString(Arrays.hashCode(body)) + "\"";
         ctx.headerSet("ETag", etag);
-        ctx.headerSet("Cache-Control", "public, max-age=0, must-revalidate");
+        ctx.headerSet("Cache-Control", PRIVATE_CACHE_CONTROL);
         if (skin.variant() != null && !skin.variant().isBlank())
             ctx.headerSet("X-Skin-Variant", skin.variant());
         if (etag.equals(ctx.header("If-None-Match"))) {
@@ -152,28 +161,34 @@ public class User {
     }
 
     /**
-     * 解析衣柜条目 id；缺参或非法一律按"条目不存在"处理
+     * 解析衣柜条目 id；缺参、空白或非数字抛参数错误，条目是否存在由业务层判断
      */
     private static Long parseItemId(String id) {
-        if (id == null || id.isBlank()) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        if (id == null || id.isBlank()) throw ApiException.of(ErrorCode.PARAM_INVALID);
         try {
             return Long.valueOf(id.trim());
         } catch (NumberFormatException e) {
-            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+            throw ApiException.of(ErrorCode.PARAM_INVALID);
         }
     }
 
     /**
-     * 解析尺寸参数；非法时已写好 400 响应并返回 {@code null}
+     * 解析尺寸参数；缺省用默认边长，非整数或越界（1-512）时已写好 400 响应并返回 {@code null}
      */
     private static Integer parseSide(Context ctx, String size) throws Throwable {
         if (size == null || size.isBlank()) return AvatarRenderer.DEFAULT_SIZE;
+        int value;
         try {
-            return AvatarRenderer.clampSize(Integer.parseInt(size.trim()));
+            value = Integer.parseInt(size.trim());
         } catch (NumberFormatException e) {
             badRequest(ctx, ErrorCode.AVATAR_SIZE_INVALID);
             return null;
         }
+        if (value < AvatarRenderer.MIN_SIZE || value > AvatarRenderer.MAX_SIZE) {
+            badRequest(ctx, ErrorCode.AVATAR_SIZE_INVALID);
+            return null;
+        }
+        return value;
     }
 
     /**
@@ -191,12 +206,12 @@ public class User {
     /**
      * 输出 PNG；{@code png} 为空时用占位头像兜底
      */
-    private static void writeImage(Context ctx, byte[] png, int side) throws Throwable {
+    private static void writeImage(Context ctx, byte[] png, int side, String cacheControl) throws Throwable {
         byte[] body = png == null ? AvatarRenderer.placeholder(side) : png;
-        // ETag 取内容摘要：切换皮肤后同一 URL 的 ETag 会变，浏览器必须拿新图，不会再挂 600 秒旧缓存
+        // ETag 取内容摘要：切换皮肤后同一 URL 的 ETag 会变，浏览器必须拿新图，不会再挂旧缓存
         String etag = "\"" + Integer.toHexString(Arrays.hashCode(body)) + "\"";
         ctx.headerSet("ETag", etag);
-        ctx.headerSet("Cache-Control", "public, max-age=0, must-revalidate");
+        ctx.headerSet("Cache-Control", cacheControl);
         if (etag.equals(ctx.header("If-None-Match"))) {
             ctx.status(304);
             return;

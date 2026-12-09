@@ -121,7 +121,7 @@ public class SkinPersistenceService {
     }
 
     /**
-     * 判断异常链中是否含 SQL 完整性约束冲突（SQLState 23xxx），跨方言通用。
+     * 判断异常链中是否含唯一键冲突：MySQL 1062、SQL Server 2601/2627，其余方言按 SQLState 23xxx 兜底。
      */
     public static boolean isDuplicateKey(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause())
@@ -130,11 +130,12 @@ public class SkinPersistenceService {
     }
 
     /**
-     * 只认重复键；外键、非空等其它完整性错误不当作重复
+     * 单条 SQL 异常的唯一键冲突判定
      */
     private static boolean isDuplicateEntry(SQLException e) {
-        if (e.getErrorCode() == 1062) return true;
-        String message = e.getMessage();
-        return "23000".equals(e.getSQLState()) && message != null && message.contains("Duplicate entry");
+        int errorCode = e.getErrorCode();
+        if (errorCode == 1062 || errorCode == 2601 || errorCode == 2627) return true;
+        String state = e.getSQLState();
+        return state != null && state.startsWith("23");
     }
 }

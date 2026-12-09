@@ -88,11 +88,11 @@ public class ServerRegistry {
     }
 
     /**
-     * 更新指标；未握手的服务器直接忽略
+     * 更新指标；未握手或已离线的服务器直接忽略
      */
     public void applyMetrics(String serverId, Map<String, Object> metrics) {
         ServerState previous = stateCache.getIfPresent(serverId);
-        if (previous == null) return;
+        if (previous == null || !previous.online()) return;
         // 可空指标必须显式装箱：三元表达式里 double 与 Double 混用会自动拆箱，缺值时 NPE
         Integer onlinePlayers = metrics.containsKey("online")
                 ? Integer.valueOf(number(metrics, "online", 0).intValue()) : previous.onlinePlayers();

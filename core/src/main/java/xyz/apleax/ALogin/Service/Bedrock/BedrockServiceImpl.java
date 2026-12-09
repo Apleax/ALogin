@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
 @DamiTopic("bedrock")
 public class BedrockServiceImpl {
     /**
-     * 服务器标识：与 {@code BedrockHandoffVO}/{@code BedrockConsumeHandoffVO} 的 @Pattern 保持一致
+     * 服务器标识：1-32 位字母、数字、点、下划线、短横线
      */
     private static final Pattern SERVER_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,32}$");
 
@@ -224,7 +224,7 @@ public class BedrockServiceImpl {
     }
 
     /**
-     * 服务器标识：与 VO 的 @Pattern 同规则（1-32 位字母、数字、点、下划线、短横线）
+     * 服务器标识：1-32 位字母、数字、点、下划线、短横线
      */
     private static boolean isValidServerId(String serverId) {
         return serverId != null && SERVER_ID_PATTERN.matcher(serverId).matches();

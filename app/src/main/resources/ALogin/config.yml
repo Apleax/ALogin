@@ -99,8 +99,6 @@ Avatar:
   default-source: ""
   # 远程默认头像的下载超时（毫秒），可选
   fetch-timeout-ms: 3000
-  # 头像响应的浏览器缓存秒数，可选
-  cache-seconds: 600
 
 # 正版（微软设备码授权 + 免密断言）配置块
 # 设备码授权借用 Minecraft 启动器官方凭据，无需 Azure 应用注册，因此没有 oauth 配置项
