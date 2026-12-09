@@ -49,6 +49,7 @@ public final class VelocityPlatform implements Platform {
     public Map<String, Object> metrics() {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("online", proxy.getPlayerCount());
+        data.put("max", proxy.getConfiguration().getShowMaxPlayers());
         data.put("ts", System.currentTimeMillis());
         return data;
     }

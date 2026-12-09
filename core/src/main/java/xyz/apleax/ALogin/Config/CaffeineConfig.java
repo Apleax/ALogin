@@ -7,6 +7,7 @@ import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
+import org.noear.solon.Solon;
 import org.noear.solon.annotation.Configuration;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.bean.LifecycleBean;
@@ -14,6 +15,7 @@ import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
+import xyz.apleax.ALogin.POJO.Handoff;
 import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
@@ -41,6 +43,10 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
      * 头像渲染缓存的总字节上限
      */
     private static final long AVATAR_RENDER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
+    /**
+     * 头像未命中负缓存存活时间
+     */
+    private static final Duration AVATAR_MISS_CACHE_TTL = Duration.ofMinutes(1);
 
     private static void onRemoval(Object key, Object value, RemovalCause cause) {
         log.debug(CACHE_REMOVED_SIMPLE, key, cause);
@@ -144,7 +150,7 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .build(AvatarDefaultProvider::resolve);
     }
 
-    // 头像渲染结果缓存：key = mcUuid|size|overlay，按总字节数限额
+    // 头像渲染结果缓存：key = mcUuid|版本|size|overlay，按总字节数限额
     @Managed(name = "AvatarRenderCache", index = -100)
     public Cache<@NotNull String, byte[]> AvatarRenderCache() {
         return Caffeine.newBuilder()
@@ -156,6 +162,29 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .build();
     }
 
+    /**
+     * 默认头像按边长编码后的 PNG 缓存：key = 来源|边长；由 {@code AvatarDefaultProvider} 自持
+     */
+    public static Cache<@NotNull String, byte[]> avatarDefaultPngCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(16)
+                .recordStats()
+                .build();
+    }
+
+    /**
+     * 头像未命中负缓存：key = mcUuid|版本，值为标记；由 {@code AvatarServiceImpl} 自持，短 TTL 避免脏标记
+     */
+    public static Cache<@NotNull String, Boolean> avatarMissCache() {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(10_000)
+                .expireAfterWrite(AVATAR_MISS_CACHE_TTL)
+                .recordStats()
+                .build();
+    }
+
     // 皮肤处理状态：上传后写入，10 分钟无更新即过期；只放内存，不进库
     @Managed(name = "SkinStatusCache", index = -100)
     public Cache<@NotNull String, SkinStatusVO> SkinStatusCache() {
@@ -163,6 +192,25 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 .removalListener(CaffeineConfig::onRemoval)
                 .maximumSize(3_000)
                 .expireAfterWrite(Duration.ofMinutes(10))
+                .recordStats()
+                .build();
+    }
+
+    // 基岩版登录交接票据：key = serverId:xuid，登录侧 Geyser 签发、游戏侧 Geyser 一次性消费
+    @Managed(name = "HandoffCache", index = -100)
+    public Cache<@NotNull String, Handoff> HandoffCache() {
+        return handoffCache(Duration.ofSeconds(Solon.cfg().getLong("Bedrock.handoff.ttl-seconds", 60L)),
+                Solon.cfg().getLong("Bedrock.handoff.max-size", 3000L));
+    }
+
+    /**
+     * 票据缓存的构造入口：单独抽出来，单测可以用短 TTL 验证过期语义（生产走 {@link #HandoffCache()}）
+     */
+    static Cache<@NotNull String, Handoff> handoffCache(Duration ttl, long maxSize) {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(maxSize)
+                .expireAfterWrite(ttl)
                 .recordStats()
                 .build();
     }

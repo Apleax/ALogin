@@ -18,12 +18,12 @@ import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 import xyz.apleax.ALogin.Util.AvatarCacheKeys;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
+import xyz.apleax.ALogin.VO.SkinDownloadVO;
 import xyz.apleax.ALogin.VO.SkinLibraryVO;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -38,7 +38,12 @@ public class SkinLibraryServiceImpl {
      * 衣柜上限（含正在使用的那一条）
      */
     public static final int LIBRARY_LIMIT = 5;
+    /**
+     * 按账号串行的锁分段数：同账号固定落同一把锁，账号再多也不会多占内存
+     */
+    private static final int ACCOUNT_LOCK_STRIPES = 64;
     private static final String PREVIEW_PATH = "/api/web/user/SkinAvatar";
+    private static final String DOWNLOAD_PATH = "/api/web/user/SkinDownload";
 
     private final ISkinLibraryService skinLibraryService;
     private final ISkinService skinService;
@@ -50,7 +55,7 @@ public class SkinLibraryServiceImpl {
     /**
      * 按账号串行化切换与删除，避免两者并发时删掉刚被设为在用的条目
      */
-    private final ConcurrentHashMap<String, ReentrantLock> accountLocks = new ConcurrentHashMap<>();
+    private final ReentrantLock[] accountLocks = createAccountLocks();
 
     public SkinLibraryServiceImpl(@Ds("DataBase") ISkinLibraryService skinLibraryService,
                                   @Ds("DataBase") ISkinService skinService,
@@ -85,7 +90,8 @@ public class SkinLibraryServiceImpl {
             if (active) activeId = String.valueOf(row.getId());
             items.add(new SkinLibraryVO.Item(String.valueOf(row.getId()), active, String.valueOf(row.getSkinUuid()),
                     row.getCreatedAt() == null ? 0L : row.getCreatedAt(),
-                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128"));
+                    PREVIEW_PATH + "?id=" + row.getId() + "&size=128",
+                    DOWNLOAD_PATH + "?id=" + row.getId()));
         }
         return new SkinLibraryVO(LIBRARY_LIMIT, activeId, items);
     }
@@ -137,7 +143,13 @@ public class SkinLibraryServiceImpl {
      * 取账号对应的锁
      */
     private ReentrantLock lockFor(String account) {
-        return accountLocks.computeIfAbsent(account, key -> new ReentrantLock());
+        return accountLocks[Math.floorMod(account.hashCode(), ACCOUNT_LOCK_STRIPES)];
+    }
+
+    private static ReentrantLock[] createAccountLocks() {
+        ReentrantLock[] locks = new ReentrantLock[ACCOUNT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) locks[i] = new ReentrantLock();
+        return locks;
     }
 
     /**
@@ -162,6 +174,25 @@ public class SkinLibraryServiceImpl {
         if (png == null) return defaultProvider.load(side);
         renderCache.put(cacheKey, png);
         return png;
+    }
+
+    /**
+     * 下载衣柜条目的原始皮肤
+     *
+     * @param id 衣柜条目 id
+     */
+    public SkinDownloadVO skinDownloadItem(Long id) {
+        String account = currentAccount();
+        if (id == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        SkinLibraryPO item = skinLibraryService.getOne(new LambdaQueryWrapper<SkinLibraryPO>()
+                .select(SkinLibraryPO::getId, SkinLibraryPO::getSkinUuid,
+                        SkinLibraryPO::getSkinImg, SkinLibraryPO::getVariant)
+                .eq(SkinLibraryPO::getId, id)
+                .eq(SkinLibraryPO::getAccount, account));
+        if (item == null || item.getSkinImg() == null || item.getSkinImg().length == 0)
+            throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        return new SkinDownloadVO(item.getSkinImg(), item.getVariant(),
+                "skin-" + item.getSkinUuid() + ".png");
     }
 
     /**

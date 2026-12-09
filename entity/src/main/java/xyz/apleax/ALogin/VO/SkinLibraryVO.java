@@ -18,8 +18,9 @@ public record SkinLibraryVO(int limit, String activeId, List<Item> items) {
      * @param active    是否是当前使用的那一条
      * @param skinUuid  MineSkin 皮肤 UUID
      * @param createdAt 创建时间（epoch 毫秒）
-     * @param preview   预览图地址
+     * @param preview   预览图地址（相对站点根）
+     * @param download  原始皮肤下载地址（相对站点根）
      */
-    public record Item(String id, boolean active, String skinUuid, long createdAt, String preview) {
+    public record Item(String id, boolean active, String skinUuid, long createdAt, String preview, String download) {
     }
 }

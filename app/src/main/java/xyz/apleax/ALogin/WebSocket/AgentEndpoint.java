@@ -41,7 +41,9 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             case "hello" -> hello(socket, data);
             case "metrics" -> {
                 String serverId = socket.name();
-                if (serverId != null) serverRegistry.applyMetrics(serverId, data);
+                // 仅有当前持有该 serverId 的连接上报的指标有效
+                if (serverId != null && sessions.get(serverId) == socket)
+                    serverRegistry.applyMetrics(serverId, data);
             }
             default -> log.debug("忽略未知帧类型: {}", frame.get("type"));
         }

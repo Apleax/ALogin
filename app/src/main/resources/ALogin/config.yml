@@ -99,8 +99,6 @@ Avatar:
   default-source: ""
   # 远程默认头像的下载超时（毫秒），可选
   fetch-timeout-ms: 3000
-  # 头像响应的浏览器缓存秒数，可选
-  cache-seconds: 600
 
 # 正版（微软设备码授权 + 免密断言）配置块
 # 设备码授权借用 Minecraft 启动器官方凭据，无需 Azure 应用注册，因此没有 oauth 配置项
@@ -117,6 +115,14 @@ Premium:
     timeout-ms: 3500
     # 断言时间戳允许的时钟偏移（秒）
     clock-skew-seconds: 120
+
+# 基岩版登录交接票据（登录侧 Geyser 签发、游戏侧 Geyser 一次性消费，只放内存）
+Bedrock:
+  handoff:
+    # 票据有效期（秒），过期后消费返回 404012
+    ttl-seconds: 60
+    # 同时存在的票据上限，超出按写入顺序淘汰
+    max-size: 3000
 
 # ===== 服务器代理接入 =====
 # Paper / Velocity 服务端代理经 WebSocket 上报玩家数、TPS、MSPT

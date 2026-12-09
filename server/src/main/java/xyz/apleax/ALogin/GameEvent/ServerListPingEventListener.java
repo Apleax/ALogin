@@ -15,6 +15,7 @@ import org.noear.solon.annotation.Condition;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.Props;
 import org.noear.solon.core.util.ResourceUtil;
+import xyz.apleax.ALogin.Service.Agent.ServerRegistry;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,6 +38,11 @@ public class ServerListPingEventListener implements EventListener<@NotNull Serve
     private static final List<MiniMotd> minimotd = loadMiniMotd();
     private static final List<byte[]> favicons = loadFavicons();
     private final MiniMessage mm = MiniMessage.miniMessage();
+    private final ServerRegistry serverRegistry;
+
+    public ServerListPingEventListener(ServerRegistry serverRegistry) {
+        this.serverRegistry = serverRegistry;
+    }
 
     @Override
     public @NotNull Class<ServerListPingEvent> eventType() {
@@ -49,7 +55,7 @@ public class ServerListPingEventListener implements EventListener<@NotNull Serve
         if (event.getPingType().equals(ServerListPingType.MODERN_FULL_RGB)) event.setStatus(Status.builder()
                 .description(currentMotd())
                 .favicon(currentFavicon())
-                .playerInfo(Status.PlayerInfo.onlineCount())
+                .playerInfo(ServerListPingPlayerInfo.resolvePlayerInfo(serverRegistry.list()))
                 .versionInfo(new Status.VersionInfo(MinecraftServer.VERSION_NAME, event.getConnection().getProtocolVersion()))
                 .build());
         return Result.SUCCESS;

@@ -12,7 +12,7 @@ import java.time.Duration;
 import java.util.Map;
 
 /**
- * 调用 ALogin 的 HTTP 接口: 密码登录换取 sa-token, 以及基岩版 XUID 的免密登录与绑定
+ * 调用 ALogin 的 HTTP 接口: 密码登录换取 sa-token, 基岩版 XUID 的免密登录与绑定, 以及登录交接票据的签发与消费
  *
  * @author Apleax
  */
@@ -25,6 +25,10 @@ final class ALoginClient {
             .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(3))
             .build();
+    /** 普通登录接口的响应超时 */
+    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(5);
+    /** 票据签发/消费在 Geyser 线程上有玩家等待, 用短超时 */
+    private static final Duration HANDOFF_TIMEOUT = Duration.ofMillis(1500);
 
     private final String baseUrl;
     private final Settings.Header extraHeader;
@@ -64,7 +68,7 @@ final class ALoginClient {
             body = post("/api/internal/bedrock/Bind", GSON.toJson(Map.of(
                     "token", token,
                     "xuid", xuid,
-                    "name", name == null ? "" : name)));
+                    "name", name == null ? "" : name)), DEFAULT_TIMEOUT);
         } catch (Exception e) {
             logger.warning("调用 ALogin 绑定接口失败(" + xuid + "): " + e.getMessage());
             return false;
@@ -82,12 +86,85 @@ final class ALoginClient {
     }
 
     /**
+     * 签发票据: 把登录侧换到的 token 交给游戏侧消费（一次性, 短超时）
+     *
+     * @return true 表示 ALogin 已记录该票据
+     */
+    boolean handoff(String xuid, String token, String serverId) {
+        JsonObject body;
+        try {
+            body = post("/api/internal/bedrock/Handoff", GSON.toJson(Map.of(
+                    "xuid", xuid,
+                    "token", token,
+                    "serverId", serverId)), HANDOFF_TIMEOUT);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warning("签发基岩版登录交接被中断(" + xuid + ")");
+            return false;
+        } catch (Exception e) {
+            logger.error("签发基岩版登录交接失败(" + xuid + "): " + e.getMessage());
+            return false;
+        }
+        if (body == null) {
+            logger.warning("签发基岩版登录交接失败(" + xuid + "): 认证服务返回异常");
+            return false;
+        }
+        if (!isOk(body)) {
+            logger.warning("签发基岩版登录交接失败(" + xuid + "): " + message(body, "未知原因"));
+            return false;
+        }
+        JsonElement data = body.get("data");
+        boolean accepted = data != null && data.isJsonPrimitive() && data.getAsJsonPrimitive().isBoolean()
+                && data.getAsBoolean();
+        if (!accepted) {
+            logger.warning("签发基岩版登录交接失败(" + xuid + "): 认证服务未确认");
+        }
+        return accepted;
+    }
+
+    /**
+     * 消费票据: 游戏侧用 xuid + serverId 换回登录侧签发的 token（一次性, 短超时）
+     *
+     * @return token; 票据不存在/已过期/已消费或调用失败时返回 null
+     */
+    String consumeHandoff(String xuid, String serverId) {
+        JsonObject body;
+        try {
+            body = post("/api/internal/bedrock/ConsumeHandoff", GSON.toJson(Map.of(
+                    "xuid", xuid,
+                    "serverId", serverId)), HANDOFF_TIMEOUT);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warning("消费基岩版登录交接被中断(" + xuid + ")");
+            return null;
+        } catch (Exception e) {
+            logger.error("消费基岩版登录交接失败(" + xuid + "): " + e.getMessage());
+            return null;
+        }
+        if (body == null) {
+            logger.warning("消费基岩版登录交接未命中(" + xuid + "): 认证服务返回异常");
+            return null;
+        }
+        if (!isOk(body)) {
+            logger.warning("消费基岩版登录交接未命中(" + xuid + "): " + message(body, "未知原因"));
+            return null;
+        }
+        JsonElement data = body.get("data");
+        if (data != null && data.isJsonPrimitive() && data.getAsJsonPrimitive().isString()) {
+            String token = data.getAsString();
+            if (token != null && !token.isBlank()) return token;
+        }
+        logger.warning("消费基岩版登录交接未命中(" + xuid + "): 认证服务未返回 token");
+        return null;
+    }
+
+    /**
      * 调用 ALogin 并取出 data 作为 token(登录/免密登录共用)
      */
     private Result login(String path, String jsonBody, String action) {
         JsonObject body;
         try {
-            body = post(path, jsonBody);
+            body = post(path, jsonBody, DEFAULT_TIMEOUT);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new Result(null, action + "请求被中断, 请重试");
@@ -114,11 +191,12 @@ final class ALoginClient {
     /**
      * 发起一次 JSON POST 并解析响应
      *
+     * @param timeout 响应超时
      * @throws Exception 传输层异常（网络/中断）
      */
-    private JsonObject post(String path, String jsonBody) throws Exception {
+    private JsonObject post(String path, String jsonBody, Duration timeout) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
-                .timeout(Duration.ofSeconds(5))
+                .timeout(timeout)
                 .header("Content-Type", "application/json; charset=UTF-8")
                 .header("Accept", "application/json");
         if (extraHeader != null) builder.header(extraHeader.name(), extraHeader.value());

@@ -155,6 +155,12 @@ public class PremiumAssertionHandler extends PacketHandler {
     @Override
     public boolean handleP2S(final Packet packet, final List<ChannelFutureListener> listeners) {
         if (packet instanceof S2CLoginCustomQueryPacket queryPacket && config.channel().equals(queryPacket.channel)) {
+            if (premiumProfile == null) {
+                // 非正版/基岩连接：直接以空断言回给登录服，避免把查询转给 Geyser 后无人应答
+                proxyConnection.getChannel().writeAndFlush(
+                        new C2SLoginCustomQueryAnswerPacket(queryPacket.queryId, null));
+                return false;
+            }
             this.challengeQueryId = queryPacket.queryId;
             this.challenge = queryPacket.payload == null ? null : new String(queryPacket.payload, StandardCharsets.UTF_8);
         }

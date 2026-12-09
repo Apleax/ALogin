@@ -7,8 +7,8 @@ import java.util.UUID;
 /**
  * 头像渲染缓存的键与失效规则。
  * <p>
- * 玩家头像键形如 {@code 7026783d-c75e-3b2f-aa1b-30a8ba84c250|128|false}，以 mcUuid 开头；
- * 衣柜预览键形如 {@code lib:9001|128|false}，以条目 id 区分。
+ * 玩家头像键形如 {@code 7026783d-c75e-3b2f-aa1b-30a8ba84c250|v3|128|false}，以 mcUuid 开头，
+ * {@code v3} 是换肤时递增的版本号；衣柜预览键形如 {@code lib:9001|128|false}，以条目 id 区分。
  *
  * @author Apleax
  */
@@ -19,10 +19,17 @@ public final class AvatarCacheKeys {
     }
 
     /**
-     * 拼一个玩家头像缓存键；{@code mcUuid} 为空返回 {@code null}
+     * 拼一个玩家头像缓存键；{@code version} 必须是当前皮肤版本，否则会命中旧图。{@code mcUuid} 为空返回 {@code null}
      */
-    public static String of(UUID mcUuid, int size, boolean overlay) {
-        return mcUuid == null ? null : mcUuid + "|" + size + "|" + overlay;
+    public static String of(UUID mcUuid, long version, int size, boolean overlay) {
+        return mcUuid == null ? null : mcUuid + "|v" + version + "|" + size + "|" + overlay;
+    }
+
+    /**
+     * 拼一个"该玩家没有皮肤"负缓存的键；换肤后版本递增，旧键不再命中
+     */
+    public static String ofMiss(UUID mcUuid, long version) {
+        return mcUuid == null ? null : mcUuid + "|v" + version + "|miss";
     }
 
     /**

@@ -10,8 +10,10 @@ import org.noear.solon.annotation.Condition;
 import org.noear.solon.annotation.Managed;
 import xyz.apleax.ALogin.MinestomServerInit;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
+import xyz.apleax.ALogin.Util.BedrockPlayerRegistry;
 
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  *
@@ -23,11 +25,14 @@ import java.util.Optional;
 public class PlayerDisconnectEventListener implements EventListener<@NotNull PlayerDisconnectEvent> {
     private final InstanceManager instanceManager;
     private final PremiumAssertionService assertionService;
+    private final BedrockPlayerRegistry bedrockPlayerRegistry;
 
     public PlayerDisconnectEventListener(InstanceManager instanceManager,
-                                         PremiumAssertionService assertionService) {
+                                         PremiumAssertionService assertionService,
+                                         BedrockPlayerRegistry bedrockPlayerRegistry) {
         this.instanceManager = instanceManager;
         this.assertionService = assertionService;
+        this.bedrockPlayerRegistry = bedrockPlayerRegistry;
     }
 
     @Override
@@ -37,15 +42,21 @@ public class PlayerDisconnectEventListener implements EventListener<@NotNull Pla
 
     @Override
     public @NotNull Result run(@NotNull PlayerDisconnectEvent event) {
-        Optional.ofNullable(instanceManager.getInstance(
-                        MinestomServerInit.playerInstanceMap
-                                .get(event.getPlayer().getUuid())))
-                .ifPresent(instanceManager::unregisterInstance);
-        MinestomServerInit.playerInstanceMap.remove(event.getPlayer().getUuid());
-        assertionService.discard(event.getPlayer().getUuid());
-        SaTempUtil.getTempTokenList(event.getPlayer().getUuid()).forEach(
-                SaTempUtil::deleteToken
-        );
+        bedrockPlayerRegistry.remove(event.getPlayer().getUuid());
+        try {
+            // 必须先摘登记再注销实例：unregisterInstance 会再次触发 PlayerDisconnectEvent，
+            // 此时 map 里若还留着当前实例，监听器会再次注销并无限递归（日志里的 StackOverflowError）
+            UUID instanceUuid = MinestomServerInit.playerInstanceMap.remove(event.getPlayer().getUuid());
+            if (instanceUuid != null) {
+                Optional.ofNullable(instanceManager.getInstance(instanceUuid))
+                        .ifPresent(instanceManager::unregisterInstance);
+            }
+        } finally {
+            assertionService.discard(event.getPlayer().getUuid());
+            SaTempUtil.getTempTokenList(event.getPlayer().getUuid()).forEach(
+                    SaTempUtil::deleteToken
+            );
+        }
         return Result.SUCCESS;
     }
 }
