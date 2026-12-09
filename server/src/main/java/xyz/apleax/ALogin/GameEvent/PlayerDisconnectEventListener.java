@@ -13,6 +13,7 @@ import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Util.BedrockPlayerRegistry;
 
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  *
@@ -42,15 +43,20 @@ public class PlayerDisconnectEventListener implements EventListener<@NotNull Pla
     @Override
     public @NotNull Result run(@NotNull PlayerDisconnectEvent event) {
         bedrockPlayerRegistry.remove(event.getPlayer().getUuid());
-        Optional.ofNullable(instanceManager.getInstance(
-                        MinestomServerInit.playerInstanceMap
-                                .get(event.getPlayer().getUuid())))
-                .ifPresent(instanceManager::unregisterInstance);
-        MinestomServerInit.playerInstanceMap.remove(event.getPlayer().getUuid());
-        assertionService.discard(event.getPlayer().getUuid());
-        SaTempUtil.getTempTokenList(event.getPlayer().getUuid()).forEach(
-                SaTempUtil::deleteToken
-        );
+        try {
+            // 必须先摘登记再注销实例：unregisterInstance 会再次触发 PlayerDisconnectEvent，
+            // 此时 map 里若还留着当前实例，监听器会再次注销并无限递归（日志里的 StackOverflowError）
+            UUID instanceUuid = MinestomServerInit.playerInstanceMap.remove(event.getPlayer().getUuid());
+            if (instanceUuid != null) {
+                Optional.ofNullable(instanceManager.getInstance(instanceUuid))
+                        .ifPresent(instanceManager::unregisterInstance);
+            }
+        } finally {
+            assertionService.discard(event.getPlayer().getUuid());
+            SaTempUtil.getTempTokenList(event.getPlayer().getUuid()).forEach(
+                    SaTempUtil::deleteToken
+            );
+        }
         return Result.SUCCESS;
     }
 }
