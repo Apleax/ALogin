@@ -9,10 +9,15 @@ import org.noear.solon.net.annotation.ServerEndpoint;
 import org.noear.solon.net.websocket.WebSocket;
 import org.noear.solon.net.websocket.listener.SimpleWebSocketListener;
 import xyz.apleax.ALogin.Service.Agent.ServerRegistry;
+import xyz.apleax.ALogin.Util.AgentIds;
 
 import java.lang.reflect.Type;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 服务器代理的 WebSocket 入口
@@ -26,8 +31,17 @@ public class AgentEndpoint extends SimpleWebSocketListener {
     private static final Gson GSON = new Gson();
     private static final Type FRAME_TYPE = new TypeToken<Map<String, Object>>() {
     }.getType();
+    /**
+     * 冲突连接未自行断开时的强制关闭等待时间（秒）
+     */
+    private static final long DUPLICATE_CLOSE_SECONDS = 5L;
 
     private final Map<String, WebSocket> sessions = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "ALoginAgentAssign");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     @Inject
     ServerRegistry serverRegistry;
@@ -71,20 +85,47 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             socket.close(1008, "unauthorized");
             return;
         }
-        socket.nameAs(serverId);
-        // 同一 serverId 重复接入时先关闭旧连接再登记
-        WebSocket previous = sessions.put(serverId, socket);
-        if (previous != null && previous != socket) {
-            log.info("同一 serverId 重新接入，关闭旧连接，serverId={}", serverId);
-            try {
-                previous.close(1000, "replaced");
-            } catch (RuntimeException e) {
-                log.debug("关闭旧连接失败，serverId={}，原因={}", serverId, e.toString());
-            }
+        WebSocket previous = sessions.get(serverId);
+        // 同一 serverId 的活跃连接优先：旧连接保持，新连接改发新 id
+        if (previous != null && previous != socket && previous.isValid()) {
+            String assigned = AgentIds.newServerId(sessions::containsKey);
+            assign(socket, assigned);
+            log.info("serverId 已被占用，下发新 id，serverId={}, assigned={}, remote={}",
+                    serverId, assigned, socket.remoteAddress());
+            closeLater(socket);
+            return;
         }
+        socket.nameAs(serverId);
+        sessions.put(serverId, socket);
         serverRegistry.markOnline(serverId, data);
         log.info("服务器代理已接入，serverId={}, platform={}, remote={}",
                 serverId, data.get("platform"), socket.remoteAddress());
+    }
+
+    /**
+     * 下发重新分配的 serverId
+     */
+    private static void assign(WebSocket socket, String serverId) {
+        Map<String, Object> assignData = new LinkedHashMap<>();
+        assignData.put("serverId", serverId);
+        assignData.put("reason", "duplicate");
+        Map<String, Object> frame = new LinkedHashMap<>();
+        frame.put("type", "assign");
+        frame.put("data", assignData);
+        socket.send(GSON.toJson(frame));
+    }
+
+    /**
+     * 冲突连接不登记，5 秒仍未断开则强制关闭
+     */
+    private void closeLater(WebSocket socket) {
+        scheduler.schedule(() -> {
+            try {
+                if (socket.isValid()) socket.close(1000, "duplicate");
+            } catch (RuntimeException e) {
+                log.debug("冲突连接关闭失败，原因={}", e.toString());
+            }
+        }, DUPLICATE_CLOSE_SECONDS, TimeUnit.SECONDS);
     }
 
     private static Map<String, Object> parse(String text) {

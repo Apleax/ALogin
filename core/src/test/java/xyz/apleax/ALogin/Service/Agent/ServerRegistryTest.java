@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import org.junit.jupiter.api.Test;
 import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.ServerView;
+import xyz.apleax.ALogin.Util.AgentIds;
 
 import java.util.List;
 
@@ -24,7 +25,7 @@ class ServerRegistryTest {
     }
 
     private static ServerRegistry registry(Cache<String, ServerState> cache) {
-        return new ServerRegistry(cache, id -> "survival".equals(id) || "proxy".equals(id) ? "token-1" : null);
+        return new ServerRegistry(cache, () -> "token-1");
     }
 
     private static ServerState state(String id, String platform, boolean online, long lastSeen,
@@ -46,15 +47,37 @@ class ServerRegistryTest {
     }
 
     @Test
-    void authorizeOnlyAcceptsConfiguredServer() {
+    void authorizeAcceptsGlobalToken() {
         ServerRegistry registry = registry(newCache());
 
         assertTrue(registry.authorize("survival", "token-1"));
+        assertTrue(registry.authorize("srv-0123abcd", "token-1"), "任意合法 serverId 用同一全局 token 都能通过");
+    }
+
+    @Test
+    void authorizeRejectsWrongToken() {
+        ServerRegistry registry = registry(newCache());
+
         assertFalse(registry.authorize("survival", "token-2"));
-        assertFalse(registry.authorize("unknown", "token-1"));
-        assertFalse(registry.authorize(null, "token-1"));
+        assertFalse(registry.authorize("survival", ""));
         assertFalse(registry.authorize("survival", null));
-        assertFalse(registry.authorize("a.b", "token-1"), "带点的 serverId 会越界读配置");
+    }
+
+    @Test
+    void authorizeRejectsWhenTokenNotConfigured() {
+        assertFalse(new ServerRegistry(newCache(), () -> null).authorize("survival", "token-1"));
+        assertFalse(new ServerRegistry(newCache(), () -> "  ").authorize("survival", "token-1"));
+    }
+
+    @Test
+    void authorizeRejectsInvalidServerId() {
+        ServerRegistry registry = registry(newCache());
+
+        assertFalse(registry.authorize(null, "token-1"));
+        assertFalse(registry.authorize("   ", "token-1"));
+        assertFalse(registry.authorize("a.b", "token-1"), "带点的 serverId 不合法");
+        assertFalse(registry.authorize("x".repeat(AgentIds.MAX_LENGTH + 1), "token-1"), "超过 32 位不合法");
+        assertTrue(registry.authorize("x".repeat(AgentIds.MAX_LENGTH), "token-1"), "32 位边界合法");
     }
 
     @Test

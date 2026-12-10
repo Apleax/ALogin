@@ -8,13 +8,14 @@ import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import xyz.apleax.ALogin.POJO.ServerState;
 import xyz.apleax.ALogin.POJO.ServerView;
+import xyz.apleax.ALogin.Util.AgentIds;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 服务器代理状态：鉴权、心跳判定与对外的可用性视图。
@@ -52,25 +53,27 @@ public class ServerRegistry {
     public static final String REASON_PROXY_OFFLINE = "proxy-offline";
 
     private final Cache<@NotNull String, ServerState> stateCache;
-    private final Function<String, String> tokenLookup;
+    private final Supplier<String> tokenSupplier;
 
     public ServerRegistry(@Inject("ServerStateCache") Cache<@NotNull String, ServerState> stateCache) {
-        this(stateCache, serverId -> Solon.cfg().get("agent.servers." + serverId));
+        this(stateCache, () -> Solon.cfg().get("agent.token"));
     }
 
-    ServerRegistry(Cache<@NotNull String, ServerState> stateCache, Function<String, String> tokenLookup) {
+    ServerRegistry(Cache<@NotNull String, ServerState> stateCache, Supplier<String> tokenSupplier) {
         this.stateCache = stateCache;
-        this.tokenLookup = tokenLookup;
+        this.tokenSupplier = tokenSupplier;
     }
 
     /**
-     * 校验服务器上报凭证
+     * 校验服务器上报凭证：只认全局 {@code agent.token}
      */
     public boolean authorize(String serverId, String token) {
-        // serverId 直接拼进配置路径，带点的 id 会越界读到别的配置项
-        if (serverId == null || token == null || serverId.isBlank() || serverId.contains(".")) return false;
-        String expected = tokenLookup.apply(serverId);
-        if (expected == null) return false;
+        if (!AgentIds.isValid(serverId) || token == null || token.isBlank()) return false;
+        String expected = tokenSupplier.get();
+        if (expected == null || expected.isBlank()) {
+            log.warn("agent.token 未配置，拒绝服务器代理接入，serverId={}", serverId);
+            return false;
+        }
         return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
                 token.getBytes(StandardCharsets.UTF_8));
     }

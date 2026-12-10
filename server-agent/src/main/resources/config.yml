@@ -1,9 +1,11 @@
 # ALogin 服务器代理配置
 # 后端 WebSocket 地址，wss:// 或 ws://
 backend: "wss://www.badqin.top/ws/agent"
-# 服务器标识，必须与后端 agent.servers 下的键一致
-server-id: "survival"
-# 后端为该服务器分配的 token
+# server-id 可省略：缺省自动生成并写入同目录的 server-id.txt
+# server-id: "srv-0123abcd"
+# 显示名，缺省用平台名
+display-name: ""
+# 与后端 agent.token 一致的共享 token
 token: "change-me"
 # 上报间隔（秒）
 interval-seconds: 5
