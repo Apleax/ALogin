@@ -30,7 +30,8 @@ public final class VelocityAgent {
 
     @Subscribe
     public void onProxyInitialization(ProxyInitializeEvent event) {
-        AgentConfig config = AgentConfig.load(dataDirectory.resolve("config.yml"), logger::info);
-        new ServerAgent(new VelocityPlatform(proxy, this, logger), config).start();
+        Path configFile = dataDirectory.resolve("config.yml");
+        AgentConfig config = AgentConfig.load(configFile, logger::info);
+        new ServerAgent(new VelocityPlatform(proxy, this, logger), config, configFile).start();
     }
 }

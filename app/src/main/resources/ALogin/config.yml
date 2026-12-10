@@ -127,6 +127,5 @@ Bedrock:
 # ===== 服务器代理接入 =====
 # Paper / Velocity 服务端代理经 WebSocket 上报玩家数、TPS、MSPT
 agent:
-  # 键为代理配置里的 server-id，值为该服务器上报用的 token
-  servers:
-    # survival: "替换为随机 token"
+  # 所有服务器代理共享的上报 token，需与各代理配置里的 token 一致
+  token: "替换为随机 token"
