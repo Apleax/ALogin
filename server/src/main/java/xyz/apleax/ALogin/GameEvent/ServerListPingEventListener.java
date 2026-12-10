@@ -2,6 +2,7 @@ package xyz.apleax.ALogin.GameEvent;
 
 import lombok.extern.slf4j.Slf4j;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.minestom.server.MinecraftServer;
@@ -15,6 +16,7 @@ import org.noear.solon.annotation.Condition;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.Props;
 import org.noear.solon.core.util.ResourceUtil;
+import xyz.apleax.ALogin.POJO.ServerView;
 import xyz.apleax.ALogin.Service.Agent.ServerRegistry;
 
 import java.io.IOException;
@@ -52,12 +54,27 @@ public class ServerListPingEventListener implements EventListener<@NotNull Serve
     @Override
     public @NotNull Result run(ServerListPingEvent event) {
         if (event.getConnection() == null) return Result.INVALID;
-        if (event.getPingType().equals(ServerListPingType.MODERN_FULL_RGB)) event.setStatus(Status.builder()
-                .description(currentMotd())
-                .favicon(currentFavicon())
-                .playerInfo(ServerListPingPlayerInfo.resolvePlayerInfo(serverRegistry.list()))
-                .versionInfo(new Status.VersionInfo(MinecraftServer.VERSION_NAME, event.getConnection().getProtocolVersion()))
-                .build());
+        if (event.getPingType().equals(ServerListPingType.MODERN_FULL_RGB)) {
+            List<ServerView> servers = serverRegistry.list();
+            boolean serverAvailable = ServerListPingPlayerInfo.serverAvailable(servers);
+            Status.PlayerInfo playerInfo;
+            Component description;
+            if (serverAvailable) {
+                description = currentMotd();
+                playerInfo = ServerListPingPlayerInfo.resolvePlayerInfo(servers);
+                if (playerInfo == null) playerInfo = Status.PlayerInfo.onlineCount();
+            } else {
+                description = Component.text("服务器暂时不可用，请稍后再试", NamedTextColor.RED);
+                // 不可用时人数显示 0/0，MOTD 已标记不可用
+                playerInfo = new Status.PlayerInfo(0, 0);
+            }
+            event.setStatus(Status.builder()
+                    .description(description)
+                    .favicon(currentFavicon())
+                    .playerInfo(playerInfo)
+                    .versionInfo(new Status.VersionInfo(MinecraftServer.VERSION_NAME, event.getConnection().getProtocolVersion()))
+                    .build());
+        }
         return Result.SUCCESS;
     }
 
