@@ -90,6 +90,45 @@ Security:
   encryption:
     # 加密算法: SHA256, SHA512, Argon2（新注册账号使用；存量账号按各自记录中的算法验证）
     algorithm: Argon2
+  # Pepper/key-version：密码哈希附加的密钥（Argon2 withSecret），防“只拖库”的离线爆破
+  pepper:
+    # 总开关；默认关闭。关闭时不生成/不轮换、新哈希不写 pepper，
+    # 但已有 pepper_version 的账号仍会用文件中的 secret 验证（回滚安全）
+    enabled: false
+    # pepper 文件名：相对运行目录 ./ALogin/，也可填绝对路径；
+    # 该文件与数据库备份必须分开保存，丢失会导致已升级账号只能通过重置密码恢复
+    file: "peppers.json"
+  # Argon2 全局并发闸门：每次哈希约 64MB 内存，限制同时哈希的数量
+  argon2:
+    # 同时进行的 Argon2 哈希上限，范围 1-8（默认 2）
+    max-concurrent: 2
+    # 排队超时（毫秒），超时返回 429004（默认 5000）
+    queue-timeout-ms: 5000
+
+# 登录限流（账号级失败计数 + 邮箱验证码挑战 + 锁定）
+LoginThrottle:
+  # 总开关；硬约束：默认必须为 false，关闭时登录行为与 1.7.0 一致
+  enabled: false
+  # 失败计数窗口（分钟）
+  window-minutes: 30
+  # 窗口内失败多少次触发邮箱验证码挑战
+  max-failures: 3
+  # 锁定分钟数
+  lock-minutes: 10
+  # 验证码通过后允许再次尝试密码的分钟数
+  verify-grace-minutes: 10
+  # 验证码重发冷却（秒）
+  code-resend-seconds: 60
+  # 每日每账号验证码发送上限
+  daily-limit-per-account: 10
+  # 每日每 IP 验证码发送上限
+  daily-limit-per-ip: 30
+  # 同 IP 密码失败多少次进入冷却
+  ip-failure-threshold: 10
+  # IP 失败计数窗口（分钟）
+  ip-window-minutes: 10
+  # IP 冷却时长（分钟）
+  ip-cooldown-minutes: 5
 
 # 玩家头像兜底配置（接口 GET /api/web/user/Avatar）
 # 头像本身由 skin 表的玩家皮肤现场渲染，这里只决定"取不到皮肤时返回什么"

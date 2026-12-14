@@ -38,6 +38,10 @@ public class AccountPO {
      */
     private String algorithm;
     /**
+     * 密码哈希使用的 pepper 版本；NULL=旧哈希无 pepper
+     */
+    private Integer pepperVersion;
+    /**
      * 用户头像存储路径
      */
     private String avatar;

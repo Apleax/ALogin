@@ -7,6 +7,7 @@ CREATE TABLE `account`
     `password`                   varchar(255)    NOT NULL COMMENT '密码',
     `salt`                       varchar(32)     NOT NULL COMMENT '盐值',
     `algorithm`                  varchar(15)     NOT NULL COMMENT '使用的加密算法',
+    `pepper_version`             int                                                            DEFAULT NULL COMMENT '密码哈希使用的 pepper 版本；NULL=旧哈希无 pepper',
     `avatar`                     varchar(255)                                                   DEFAULT NULL COMMENT '用户头像uuid',
     `mc_uuid`                    varchar(38)     NOT NULL COMMENT '服务器内uuid',
     `premium_uuid`               varchar(36)                                                    DEFAULT NULL COMMENT '正版UUID',

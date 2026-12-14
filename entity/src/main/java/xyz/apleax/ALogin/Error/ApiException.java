@@ -50,6 +50,15 @@ public final class ApiException extends RuntimeException {
     }
 
     /**
+     * 携带附带数据，并按文案模板格式化参数（如「账号已锁定，请 %d 分钟后重试」）
+     * <p>
+     * 无参数时与 {@link #withData(ErrorCode, Object)} 完全一致，不改变既有静态方法语义。
+     */
+    public static ApiException withData(ErrorCode code, Object data, Object... args) {
+        return new ApiException(code, format(code, args), data, null);
+    }
+
+    /**
      * 外部文案原样使用，不做格式化
      */
     public static ApiException raw(ErrorCode code, String description) {
