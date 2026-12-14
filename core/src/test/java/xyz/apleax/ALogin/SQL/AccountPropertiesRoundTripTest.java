@@ -70,6 +70,7 @@ class AccountPropertiesRoundTripTest {
                         password VARCHAR(255) NOT NULL,
                         salt VARCHAR(32) NOT NULL,
                         algorithm VARCHAR(15) NOT NULL,
+                        pepper_version INT,
                         avatar VARCHAR(255),
                         mc_uuid VARCHAR(38) NOT NULL,
                         premium_uuid VARCHAR(36),
@@ -101,12 +102,15 @@ class AccountPropertiesRoundTripTest {
             accountPO.setPassword("hashed");
             accountPO.setSalt("salt");
             accountPO.setAlgorithm("ARGON2");
+            accountPO.setPepperVersion(3);
             accountPO.setRegistrationTime(System.currentTimeMillis() / 1000);
             accountPO.setMcUuid(mcUuid);
             accountPO.setProperties(List.of(texture));
             assertEquals(1, mapper.insert(accountPO));
 
             AccountPO loaded = mapper.selectById(1L);
+            // 契约：account.pepper_version（NULL=旧哈希无 pepper）必须能读写
+            assertEquals(3, loaded.getPepperVersion());
             List<GameProfile.Property> properties = loaded.getProperties();
             assertEquals(1, properties.size());
             // 泛型必须被保留：若 JacksonTypeHandler 丢失字段泛型，这里会是 LinkedHashMap
