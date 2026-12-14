@@ -21,6 +21,8 @@ import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.SQL.Service.IUserConfigService;
+import xyz.apleax.ALogin.Service.Account.IpSendQuota;
+import xyz.apleax.ALogin.Service.Account.IpThrottleState;
 import xyz.apleax.ALogin.Service.User.AvatarDefaultProvider;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
@@ -109,6 +111,19 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                     AccountPO accountPO = accountService.getOne(queryWrapper);
                     return accountPO == null ? null : accountPO.getAccount();
                 });
+    }
+
+    // IP 冷却缓存：key = 客户端 IP，值是不可变的窗口状态。窗口长度（默认 10 分钟）由缓存 TTL 决定，
+    // 失败阈值/冷却时长由 LoginThrottleService 解释（写回状态时刷新 TTL，冷却期不会因窗口过期而丢）
+    @Managed(name = "IpThrottleCache", index = -100)
+    public Cache<@NotNull String, IpThrottleState> IpThrottleCache() {
+        return ipThrottleCache(Duration.ofMinutes(10));
+    }
+
+    // IP 发信配额缓存：key = 客户端 IP，24h 窗口，日上限 30 封（规格 §3.4）
+    @Managed(name = "IpSendQuotaCache", index = -100)
+    public Cache<@NotNull String, IpSendQuota> IpSendQuotaCache() {
+        return ipSendQuotaCache(Duration.ofHours(24));
     }
 
     // 用户配置缓存：无行时返回默认对象（两个开关都是开），由 UserConfigServiceImpl 解释
@@ -201,6 +216,30 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
     public Cache<@NotNull String, Handoff> HandoffCache() {
         return handoffCache(Duration.ofSeconds(Solon.cfg().getLong("Bedrock.handoff.ttl-seconds", 60L)),
                 Solon.cfg().getLong("Bedrock.handoff.max-size", 3000L));
+    }
+
+    /**
+     * IP 冷却缓存的构造入口：单独抽出来，单测可以用短 TTL 验证窗口过期语义（生产走 {@link #IpThrottleCache()}）
+     */
+    static Cache<@NotNull String, IpThrottleState> ipThrottleCache(Duration ttl) {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(10_000)
+                .expireAfterWrite(ttl)
+                .recordStats()
+                .build();
+    }
+
+    /**
+     * IP 发信配额缓存的构造入口：单独抽出来，单测可以直接构造（生产走 {@link #IpSendQuotaCache()}）
+     */
+    static Cache<@NotNull String, IpSendQuota> ipSendQuotaCache(Duration ttl) {
+        return Caffeine.newBuilder()
+                .removalListener(CaffeineConfig::onRemoval)
+                .maximumSize(10_000)
+                .expireAfterWrite(ttl)
+                .recordStats()
+                .build();
     }
 
     /**

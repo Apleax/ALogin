@@ -28,6 +28,7 @@ import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
+import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.Remote.AccountService;
@@ -61,17 +62,20 @@ public class Account {
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PremiumAssertionService assertionService;
     private final PermissionService permissionService;
+    private final LoginThrottleService loginThrottleService;
 
     public Account(AccountService accountService,
                    @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                    @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
                    PremiumAssertionService assertionService,
-                   PermissionService permissionService) {
+                   PermissionService permissionService,
+                   LoginThrottleService loginThrottleService) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.assertionService = assertionService;
         this.permissionService = permissionService;
+        this.loginThrottleService = loginThrottleService;
     }
 
     @SaIgnore
@@ -87,8 +91,17 @@ public class Account {
     @SaIgnore
     @Mapping(path = "/VerifyCode", method = MethodType.POST,
             name = "验证码", description = "获取一个验证码发送到请求的邮箱")
-    public Result<Void> VerifyCode(@Validated VerifyCodeVO verifyCodeVO) {
+    public Result<Void> VerifyCode(@Validated VerifyCodeVO verifyCodeVO, Context context) {
         if (verifyCodeVO == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
+        // 登录挑战态重发：未注册/不存在统一 401005（不发信、不新增枚举面），
+        // 其余准入（非挑战态/锁定/60s 冷却/日上限）由 LoginThrottleService 判定并抛错
+        if (verifyCodeVO instanceof LoginVerifyCodeVO loginVerifyCodeVO) {
+            String email = loginVerifyCodeVO.getEmail();
+            String account = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
+            if (account == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, AccountType.EMAIL.getValue());
+            loginThrottleService.issueChallenge(account, email, context.realIp());
+            return ApiResults.ok();
+        }
         VerifyCodeKey verifyCodeKey = null;
         if (verifyCodeVO instanceof RegisterVerifyCodeVO registerVerifyCodeVO) {
             if (!EMAIL_REGEX.matcher(registerVerifyCodeVO.getEmail()).matches())
