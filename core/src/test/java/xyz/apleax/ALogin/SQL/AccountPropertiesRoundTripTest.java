@@ -70,6 +70,7 @@ class AccountPropertiesRoundTripTest {
                         password VARCHAR(255) NOT NULL,
                         salt VARCHAR(32) NOT NULL,
                         algorithm VARCHAR(15) NOT NULL,
+                        pepper_version INT,
                         avatar VARCHAR(255),
                         mc_uuid VARCHAR(38) NOT NULL,
                         premium_uuid VARCHAR(36),

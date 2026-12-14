@@ -1,0 +1,701 @@
+package xyz.apleax.ALogin.Service.Account;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.config.GlobalConfig;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import xyz.apleax.ALogin.Config.LoginThrottleProperties;
+import xyz.apleax.ALogin.Enum.AccountType;
+import xyz.apleax.ALogin.Enum.LoginDevice;
+import xyz.apleax.ALogin.Enum.VerifyCodeType;
+import xyz.apleax.ALogin.Error.ApiException;
+import xyz.apleax.ALogin.Error.ErrorCode;
+import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.LoginThrottlePO;
+import xyz.apleax.ALogin.POJO.VerifyCodeKey;
+import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
+import xyz.apleax.ALogin.SQL.Mapper.LoginThrottleMapper;
+import xyz.apleax.ALogin.SQL.Service.Impl.ILoginThrottleServiceImpl;
+import xyz.apleax.ALogin.Util.RandomStringUtils;
+
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 登录限流状态机：真实 H2（MySQL 模式）+ MyBatis-Plus 真实 SQL，时钟可注入，
+ * 覆盖规格 §8.1 的 #2/#3/#4/#6/#7/#8/#9/#10/#13/#14 与 §3.4 的冷却/日上限。
+ * <p>
+ * 并发用例每个线程各持一个 SqlSession（MyBatis session 非线程安全），共享 Caffeine 缓存与假时钟，
+ * 与生产"多请求并发打同一行"的形态一致。
+ *
+ * @author Apleax
+ */
+class LoginThrottleServiceTest {
+    private static final String IP = "203.0.113.7";
+    private static final long MINUTE = 60_000L;
+    private static final long SECOND = 1_000L;
+    private static final long START = 1_760_000_000_000L;
+    private static final AtomicInteger DB_SEQ = new AtomicInteger();
+
+    private final AtomicLong now = new AtomicLong(START);
+    private final AtomicInteger mailCount = new AtomicInteger();
+    private final List<String> sentCodes = Collections.synchronizedList(new ArrayList<>());
+    private TestProperties props;
+    private TestDb db;
+    private LoadingCache<String, AccountPO> accountCache;
+    private Cache<String, IpThrottleState> ipThrottleCache;
+    private Cache<String, IpSendQuota> ipSendQuotaCache;
+    private LoadingCache<VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
+    private LoginThrottleService throttle;
+
+    /**
+     * 时间推进辅助
+     */
+    private static long minutes(int value) {
+        return value * MINUTE;
+    }
+
+    private static long seconds(int value) {
+        return value * SECOND;
+    }
+
+    private static Long longOf(Object value) {
+        return value == null ? null : ((Number) value).longValue();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> dataOf(ApiException e) {
+        return (Map<String, Object>) e.data();
+    }
+
+    private static ApiException assertApiError(ErrorCode expected, Executable executable) {
+        ApiException e = assertThrows(ApiException.class, executable);
+        assertEquals(expected, e.errorCode(), "错误码不符: " + e.description());
+        return e;
+    }
+
+    @BeforeEach
+    void setUp() {
+        now.set(START);
+        mailCount.set(0);
+        sentCodes.clear();
+        props = new TestProperties();
+        db = new TestDb("throttle_" + DB_SEQ.incrementAndGet());
+        accountCache = Caffeine.newBuilder().maximumSize(64).build(account -> {
+            AccountPO po = new AccountPO();
+            po.setAccount(account);
+            po.setEmail(account + "@example.com");
+            return po;
+        });
+        ipThrottleCache = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(10)).build();
+        ipSendQuotaCache = Caffeine.newBuilder().expireAfterWrite(Duration.ofHours(24)).build();
+        verifyCodeCache = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(30))
+                .build(key -> new VerifyCodePOJO(RandomStringUtils.generateLowerUpper(4), null));
+        throttle = newService();
+    }
+
+    @AfterEach
+    void tearDown() {
+        db.close();
+    }
+
+    /**
+     * 每个线程/用例一个 IService 实例（各自 SqlSession），共享缓存、时钟与邮件计数器
+     */
+    private LoginThrottleService newService() {
+        ILoginThrottleServiceImpl service = new ILoginThrottleServiceImpl();
+        service.setBaseMapper(db.mapper());
+        LoginThrottleService result = new LoginThrottleService(service, props, accountCache,
+                ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
+        result.setClock(now::get);
+        result.setVerifyCodeSender((email, code) -> {
+            mailCount.incrementAndGet();
+            sentCodes.add(code);
+            return true;
+        });
+        return result;
+    }
+
+    private LoginThrottleService newService(TestDb database) {
+        ILoginThrottleServiceImpl service = new ILoginThrottleServiceImpl();
+        service.setBaseMapper(database.mapper());
+        LoginThrottleService result = new LoginThrottleService(service, props, accountCache,
+                ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
+        result.setClock(now::get);
+        result.setVerifyCodeSender((email, code) -> {
+            mailCount.incrementAndGet();
+            sentCodes.add(code);
+            return true;
+        });
+        return result;
+    }
+
+    private LoginThrottlePO row(String account) {
+        try (SqlSession session = db.factory.openSession(true)) {
+            return session.getMapper(LoginThrottleMapper.class).selectOne(
+                    new LambdaQueryWrapper<LoginThrottlePO>().eq(LoginThrottlePO::getAccount, account));
+        }
+    }
+
+    private int rowCount() {
+        try (SqlSession session = db.factory.openSession(true)) {
+            return session.getMapper(LoginThrottleMapper.class).selectCount(null).intValue();
+        }
+    }
+
+    private ApiException fail(String account) {
+        return assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+    }
+
+    private ApiException failGame(String account) {
+        return assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
+                () -> throttle.recordPasswordFailure(account, LoginDevice.GAME, IP));
+    }
+
+    /**
+     * 3 次密码错误 → 挑战态（并自动发第 1 封信）
+     */
+    private void enterChallenge(String account) {
+        fail(account);
+        fail(account);
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+    }
+
+    private String codeOf(String account) {
+        return verifyCodeCache.get(new VerifyCodeKey(account + "@example.com", VerifyCodeType.LOGIN)).getVerifyCode();
+    }
+
+    private void enterGrace(String account) {
+        enterChallenge(account);
+        throttle.recordChallengeVerified(account, account + "@example.com", codeOf(account));
+    }
+
+    // ────────────────────────────── §8.1 #2/#3 ──────────────────────────────
+
+    @Test
+    void firstTwoFailuresReturn401005AndThirdEntersChallengeWithOneMail() {
+        fail("u1");
+        assertEquals(1, row("u1").getFailCount());
+        assertFalse(row("u1").getChallengeRequired());
+        assertEquals(0, mailCount.get());
+
+        fail("u1");
+        assertEquals(2, row("u1").getFailCount());
+        assertEquals(0, mailCount.get());
+
+        ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("u1", LoginDevice.WEB, IP, AccountType.EMAIL));
+        LoginThrottlePO row = row("u1");
+        assertEquals(3, row.getFailCount());
+        assertTrue(row.getChallengeRequired(), "第 3 次失败必须进入挑战态");
+        assertEquals(1, mailCount.get(), "第 3 次失败必须自动发一封信");
+
+        Map<String, Object> data = dataOf(challenge);
+        assertEquals(Boolean.TRUE, data.get("codeSent"));
+        assertEquals(60L, longOf(data.get("retryAfterSeconds")), "发信后重发冷却 60s（data 单位是秒）");
+        assertEquals("u***@example.com", data.get("email"), "邮箱必须脱敏");
+    }
+
+    @Test
+    void windowExpiresAndCountingRestartsFromOne() {
+        fail("u2");
+        assertEquals(1, row("u2").getFailCount());
+
+        // 超过 30 分钟窗口：失败计数从 1 重新开始，不应直接进挑战态
+        now.addAndGet(minutes(30) + 1);
+        fail("u2");
+        LoginThrottlePO row = row("u2");
+        assertEquals(1, row.getFailCount(), "超窗后必须从 1 重新计数");
+        assertEquals(now.get(), row.getWindowStart());
+        assertFalse(row.getChallengeRequired());
+        assertEquals(0, mailCount.get());
+    }
+
+    // ────────────────────────────── §8.1 #4 ──────────────────────────────
+
+    @Test
+    void challengeStateWithoutCodeRefusesPasswordCheckAndDoesNotCount() {
+        enterChallenge("u4");
+        assertEquals(3, row("u4").getFailCount());
+
+        ApiException rejected = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("u4", LoginDevice.WEB, IP));
+        assertEquals(Boolean.FALSE, dataOf(rejected).get("codeSent"));
+        assertEquals(1, mailCount.get(), "拒绝请求不应重复发信");
+
+        // 防御路径：调用方没先 assert 就直接记录失败，也不能计数
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("u4", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertEquals(3, row("u4").getFailCount(), "挑战态未验证时不得累计密码失败");
+    }
+
+    // ────────────────────────────── §8.1 #6 ──────────────────────────────
+
+    @Test
+    void successDeletesRow() {
+        fail("u5");
+        assertNotNull(row("u5"));
+        throttle.recordSuccess("u5");
+        assertNull(row("u5"), "登录成功后整行删除");
+    }
+
+    // ────────────────────────────── §8.1 #7/#8/#9/#10 ──────────────────────────────
+
+    @Test
+    void verifiedCodeGrantsGraceThenSecondWrongPasswordLocksForTenMinutes() {
+        enterChallenge("u6");
+        throttle.recordChallengeVerified("u6", "u6@example.com", codeOf("u6"));
+
+        fail("u6");
+        assertEquals(1, row("u6").getWithCodeFailCount(), "码后第 1 次密码错误只计数不锁");
+
+        ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("u6", LoginDevice.WEB, IP, AccountType.EMAIL));
+        LoginThrottlePO row = row("u6");
+        assertEquals(now.get() + minutes(10), row.getLockedUntil(), "码后第 2 次密码错误锁 10 分钟");
+        assertFalse(row.getChallengeRequired(), "锁定后清挑战态");
+        assertEquals(600L, longOf(dataOf(locked).get("retryAfterSeconds")));
+        assertEquals("u***@example.com", dataOf(locked).get("email"));
+
+        // 锁定期间正确密码也不能验（assert 直接 429002）
+        long lockUntil = row.getLockedUntil();
+        ApiException stillLocked = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP));
+        assertEquals(600L, longOf(dataOf(stillLocked).get("retryAfterSeconds")));
+
+        // 锁定时间不随请求递增
+        now.addAndGet(minutes(5));
+        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP));
+        assertEquals(lockUntil, row("u6").getLockedUntil(), "锁定截止时间不得被递增");
+
+        // 锁定到期：整行删除，重新给 3 次机会（前 2 次仍只是 401005，不进挑战态）
+        now.set(lockUntil + 1);
+        throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP);
+        assertNull(row("u6"), "锁到期后整行删除");
+        fail("u6");
+        fail("u6");
+        assertFalse(row("u6").getChallengeRequired(), "锁到期后重新计数，2 次失败还不应进挑战态");
+        assertEquals(2, row("u6").getFailCount());
+    }
+
+    @Test
+    void graceExpiresAfterTenMinutes() {
+        enterGrace("u7");
+        throttle.assertPasswordAttempt("u7", LoginDevice.WEB, IP);
+
+        now.addAndGet(minutes(10) + 1);
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("u7", LoginDevice.WEB, IP));
+    }
+
+    @Test
+    void wrongVerifyCodeReturns404003AndDoesNotCountPasswordFailures() {
+        enterChallenge("u8");
+        assertApiError(ErrorCode.VERIFY_CODE_INVALID,
+                () -> throttle.recordChallengeVerified("u8", "u8@example.com", "0000"));
+        assertEquals(3, row("u8").getFailCount());
+        assertEquals(0, row("u8").getWithCodeFailCount());
+        assertEquals(1, mailCount.get());
+    }
+
+    @Test
+    void verifyCodeInNonChallengeStateIsIgnored() {
+        fail("u9");
+        // 非挑战态出现 verify_code：忽略（不报错、不消耗、不建行）
+        throttle.recordChallengeVerified("u9", "u9@example.com", "0000");
+        throttle.recordChallengeVerified("u9", "u9@example.com", codeOf("u9"));
+        assertEquals(1, row("u9").getFailCount());
+    }
+
+    // ────────────────────────────── §8.1 #5 码错 5 次作废 ──────────────────────────────
+
+    @Test
+    void fiveWrongCodesInvalidateTheCode() {
+        enterChallenge("u10");
+        String actual = codeOf("u10");
+        String wrong = actual.equals("AAAA") ? "BBBB" : "AAAA";
+        for (int i = 0; i < 5; i++) {
+            assertApiError(ErrorCode.VERIFY_CODE_INVALID,
+                    () -> throttle.recordChallengeVerified("u10", "u10@example.com", wrong));
+        }
+        // 第 5 次错后码已作废：拿正确码也验不过，需要重发
+        assertApiError(ErrorCode.VERIFY_CODE_INVALID,
+                () -> throttle.recordChallengeVerified("u10", "u10@example.com", actual));
+        assertEquals(3, row("u10").getFailCount(), "码错不得计入密码失败");
+        assertEquals(0, row("u10").getWithCodeFailCount());
+    }
+
+    // ────────────────────────────── §8.1 #11 重置密码解锁 ──────────────────────────────
+
+    @Test
+    void resetPasswordClearUnlocksAccountImmediately() {
+        enterGrace("u11");
+        fail("u11");
+        assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("u11", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u11", LoginDevice.WEB, IP));
+
+        // T10 钩子：重置密码成功后调用 clear
+        throttle.clear("u11");
+        assertNull(row("u11"), "重置密码解锁后整行删除");
+        throttle.assertPasswordAttempt("u11", LoginDevice.WEB, IP);
+        fail("u11");
+        assertEquals(1, row("u11").getFailCount(), "解锁后重新计数");
+    }
+
+    // ────────────────────────────── §3.2 游戏端 ──────────────────────────────
+
+    @Test
+    void gameThirdFailureLocksDirectlyWithoutChallenge() {
+        failGame("g1");
+        failGame("g1");
+        ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("g1", LoginDevice.GAME, IP));
+        assertEquals(600L, longOf(dataOf(locked).get("retryAfterSeconds")));
+        LoginThrottlePO row = row("g1");
+        assertEquals(now.get() + minutes(10), row.getLockedUntil());
+        assertFalse(row.getChallengeRequired(), "游戏端第 3 次失败直接锁定，不进入挑战态");
+        assertEquals(0, mailCount.get(), "游戏端锁定不发验证码");
+    }
+
+    @Test
+    void gameIsRefusedWhileAccountIsInChallengeState() {
+        enterChallenge("g2");
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("g2", LoginDevice.GAME, IP));
+        assertEquals(3, row("g2").getFailCount(), "挑战态拒绝时不得计数");
+    }
+
+    // ────────────────────────────── §8.1 #13 IP 冷却 ──────────────────────────────
+
+    @Test
+    void tenFailuresFromSameIpCoolDownForFiveMinutesWithoutLockingAccounts() {
+        for (int i = 0; i < 10; i++) fail("ipacct" + i);
+
+        ApiException throttled = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, IP));
+        assertEquals(300L, longOf(dataOf(throttled).get("retryAfterSeconds")));
+
+        LoginThrottlePO first = row("ipacct0");
+        assertNull(first.getLockedUntil(), "IP 冷却不得写账号锁定");
+        assertEquals(1, first.getFailCount(), "IP 冷却不得改动账号计数");
+
+        // 冷却只影响该 IP；且冷却期间即使账号没锁也挡住
+        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, "198.51.100.9");
+
+        // 5 分钟后自动解除
+        now.addAndGet(minutes(5) + 1);
+        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, IP);
+    }
+
+    // ────────────────────────────── §8.1 #14 并发 ──────────────────────────────
+
+    @Test
+    void concurrentTenFailuresSendExactlyOneMailAndLoseNoCount() throws Exception {
+        int threads = 10;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<ErrorCode>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                // 每线程独立 SqlSession + 独立 IService，共享缓存/时钟/邮件计数
+                LoginThrottleService service = newService(db);
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    try {
+                        service.recordPasswordFailure("c1", LoginDevice.WEB, IP, AccountType.EMAIL);
+                        return ErrorCode.SUCCEED;
+                    } catch (ApiException e) {
+                        return e.errorCode();
+                    }
+                }));
+            }
+            start.countDown();
+            int challengeResponses = 0;
+            for (Future<ErrorCode> future : futures) {
+                ErrorCode code = future.get(30, TimeUnit.SECONDS);
+                if (code == ErrorCode.LOGIN_CHALLENGE_REQUIRED) challengeResponses++;
+                else assertEquals(ErrorCode.CREDENTIAL_MISMATCH, code);
+            }
+            assertTrue(challengeResponses >= 1, "并发中至少一个请求应触发挑战态");
+
+            LoginThrottlePO row = row("c1");
+            assertEquals(10, row.getFailCount(), "10 次失败必须全部计入，不能丢计数");
+            assertTrue(row.getChallengeRequired(), "终态必须是挑战态");
+            assertNull(row.getLockedUntil(), "网页端 10 次窗口失败不应直接锁定");
+            assertEquals(1, mailCount.get(), "同一账号只允许发一封信");
+            assertEquals(1, row.getSendCount(), "日发送计数应正好是 1");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    // ────────────────────────────── §3.4 重发冷却 / 日上限 ──────────────────────────────
+
+    @Test
+    void resendRequiresSixtySecondCooldownThenHitsDailyLimit() {
+        props.dailyLimitPerAccount = 3;
+        throttle = newService();
+
+        enterChallenge("r1");
+        assertEquals(1, mailCount.get());
+
+        ApiException cooldown = assertApiError(ErrorCode.VERIFY_CODE_FREQUENT,
+                () -> throttle.issueChallenge("r1", "r1@example.com", IP));
+        assertEquals(60L, longOf(cooldown.data()), "429001 的 data 是剩余秒（沿用既有约定）");
+
+        now.addAndGet(seconds(60) + 1);
+        assertTrue(throttle.issueChallenge("r1", "r1@example.com", IP));
+        assertEquals(2, mailCount.get());
+
+        now.addAndGet(seconds(60) + 1);
+        assertTrue(throttle.issueChallenge("r1", "r1@example.com", IP));
+        assertEquals(3, mailCount.get());
+
+        now.addAndGet(seconds(60) + 1);
+        ApiException daily = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.issueChallenge("r1", "r1@example.com", IP));
+        assertTrue(longOf(dataOf(daily).get("retryAfterSeconds")) > 0, "超日限返回窗口剩余秒");
+        assertEquals(3, mailCount.get(), "超日限后不得再发信");
+    }
+
+    @Test
+    void resendOnNonChallengeAccountReturns401012() {
+        fail("r2");
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.issueChallenge("r2", "r2@example.com", IP));
+        assertEquals(0, mailCount.get());
+    }
+
+    @Test
+    void sendFailureKeepsChallengeAndRefundsDailyQuota() {
+        throttle.setVerifyCodeSender((email, code) -> false);
+
+        ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> {
+                    fail("s1");
+                    fail("s1");
+                    throttle.recordPasswordFailure("s1", LoginDevice.WEB, IP, AccountType.EMAIL);
+                });
+        assertEquals(Boolean.FALSE, dataOf(challenge).get("codeSent"));
+        LoginThrottlePO row = row("s1");
+        assertTrue(row.getChallengeRequired(), "发送失败仍要保持挑战态");
+        assertEquals(0, row.getSendCount(), "发送失败不消耗日上限");
+        assertEquals(0, mailCount.get());
+
+        // 冷却后重发；提交失败 → 503001
+        now.addAndGet(seconds(60) + 1);
+        assertApiError(ErrorCode.MAIL_SEND_FAILED,
+                () -> throttle.issueChallenge("s1", "s1@example.com", IP));
+
+        // 邮件恢复后同一账号仍能正常重发
+        throttle.setVerifyCodeSender((email, code) -> {
+            mailCount.incrementAndGet();
+            return true;
+        });
+        now.addAndGet(seconds(60) + 1);
+        assertTrue(throttle.issueChallenge("s1", "s1@example.com", IP));
+        assertEquals(1, mailCount.get());
+    }
+
+    // ────────────────────────────── 未知账号 / 总开关 ──────────────────────────────
+
+    @Test
+    void unknownAccountCreatesNoRowAndSendsNoMail() {
+        throttle.assertPasswordAttempt("ghost", LoginDevice.WEB, IP);
+        assertFalse(throttle.isChallengeActive("ghost"));
+        assertNull(row("ghost"), "未知账号不得建行");
+        assertEquals(0, mailCount.get());
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.issueChallenge("ghost", "ghost@example.com", IP));
+        assertEquals(0, mailCount.get());
+    }
+
+    @Test
+    void disabledThrottleKeepsLegacyBehaviour() {
+        props.enabled = false;
+        throttle = newService();
+        for (int i = 0; i < 5; i++) fail("d1");
+        assertNull(row("d1"), "关闭时限流不得建行");
+        assertEquals(0, mailCount.get());
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.issueChallenge("d1", "d1@example.com", IP));
+    }
+
+    @Test
+    void gameDeviceUsesEmailWordingIn401005() {
+        ApiException e = failGame("g3");
+        assertEquals("邮箱或密码错误", e.description());
+    }
+
+    // ────────────────────────────── 测试夹具 ──────────────────────────────
+
+    /**
+     * 绕过静态注入配置的测试属性（生产里由 Solon 注入静态字段，getter 固定返回默认值）
+     */
+    private static final class TestProperties extends LoginThrottleProperties {
+        boolean enabled = true;
+        int windowMinutes = 30;
+        int maxFailures = 3;
+        int lockMinutes = 10;
+        int verifyGraceMinutes = 10;
+        int codeResendSeconds = 60;
+        int dailyLimitPerAccount = 10;
+        int dailyLimitPerIp = 30;
+        int ipFailureThreshold = 10;
+        int ipWindowMinutes = 10;
+        int ipCooldownMinutes = 5;
+
+        @Override
+        public boolean enabled() {
+            return enabled;
+        }
+
+        @Override
+        public int windowMinutes() {
+            return windowMinutes;
+        }
+
+        @Override
+        public int maxFailures() {
+            return maxFailures;
+        }
+
+        @Override
+        public int lockMinutes() {
+            return lockMinutes;
+        }
+
+        @Override
+        public int verifyGraceMinutes() {
+            return verifyGraceMinutes;
+        }
+
+        @Override
+        public int codeResendSeconds() {
+            return codeResendSeconds;
+        }
+
+        @Override
+        public int dailyLimitPerAccount() {
+            return dailyLimitPerAccount;
+        }
+
+        @Override
+        public int dailyLimitPerIp() {
+            return dailyLimitPerIp;
+        }
+
+        @Override
+        public int ipFailureThreshold() {
+            return ipFailureThreshold;
+        }
+
+        @Override
+        public int ipWindowMinutes() {
+            return ipWindowMinutes;
+        }
+
+        @Override
+        public int ipCooldownMinutes() {
+            return ipCooldownMinutes;
+        }
+    }
+
+    /**
+     * 真实 H2（MySQL 模式）库：建表 + MyBatis-Plus 配置，每个用例独立库名，互不干扰
+     */
+    private static final class TestDb implements AutoCloseable {
+        private static final String DDL = """
+                CREATE TABLE login_throttle (
+                    account VARCHAR(8) NOT NULL PRIMARY KEY,
+                    window_start BIGINT NOT NULL,
+                    fail_count INT NOT NULL DEFAULT 0,
+                    challenge_required BOOLEAN NOT NULL DEFAULT FALSE,
+                    challenge_sent_at BIGINT,
+                    send_count INT NOT NULL DEFAULT 0,
+                    send_window_start BIGINT,
+                    verified_until BIGINT,
+                    with_code_fail_count INT NOT NULL DEFAULT 0,
+                    locked_until BIGINT,
+                    last_fail_ip VARCHAR(45),
+                    updated_at BIGINT NOT NULL
+                )
+                """;
+
+        private final SqlSessionFactory factory;
+        private final List<SqlSession> sessions = Collections.synchronizedList(new ArrayList<>());
+
+        TestDb(String name) {
+            String url = "jdbc:h2:mem:" + name + ";MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=20000";
+            MybatisConfiguration configuration = new MybatisConfiguration();
+            GlobalConfigUtils.setGlobalConfig(configuration,
+                    new GlobalConfig().setDbConfig(new GlobalConfig.DbConfig()));
+            configuration.setEnvironment(new Environment("test", new JdbcTransactionFactory(),
+                    new UnpooledDataSource("org.h2.Driver", url, "sa", "")));
+            TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), LoginThrottlePO.class);
+            configuration.addMapper(LoginThrottleMapper.class);
+            this.factory = new MybatisSqlSessionFactoryBuilder().build(configuration);
+            try (SqlSession session = factory.openSession(true)) {
+                session.getConnection().createStatement().execute(DDL);
+            } catch (SQLException e) {
+                throw new IllegalStateException("建表失败", e);
+            }
+        }
+
+        LoginThrottleMapper mapper() {
+            SqlSession session = factory.openSession(true);
+            sessions.add(session);
+            return session.getMapper(LoginThrottleMapper.class);
+        }
+
+        @Override
+        public void close() {
+            synchronized (sessions) {
+                for (SqlSession session : sessions) {
+                    try {
+                        session.close();
+                    } catch (RuntimeException ignored) {
+                        // 关闭失败不影响用例结论
+                    }
+                }
+                sessions.clear();
+            }
+        }
+    }
+}

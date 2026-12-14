@@ -1,0 +1,641 @@
+package xyz.apleax.ALogin.Service.Account;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import lombok.extern.slf4j.Slf4j;
+import org.jetbrains.annotations.NotNull;
+import org.noear.solon.annotation.Inject;
+import org.noear.solon.annotation.Managed;
+import org.noear.solon.data.annotation.Ds;
+import xyz.apleax.ALogin.Config.LoginThrottleProperties;
+import xyz.apleax.ALogin.Enum.AccountType;
+import xyz.apleax.ALogin.Enum.LoginDevice;
+import xyz.apleax.ALogin.Enum.VerifyCodeType;
+import xyz.apleax.ALogin.Error.ApiException;
+import xyz.apleax.ALogin.Error.ErrorCode;
+import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.LoginThrottlePO;
+import xyz.apleax.ALogin.POJO.VerifyCodeKey;
+import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
+import xyz.apleax.ALogin.SQL.Mapper.LoginThrottleMapper;
+import xyz.apleax.ALogin.SQL.Service.ILoginThrottleService;
+import xyz.apleax.ALogin.Util.VerifyCodeUtil;
+
+import java.sql.SQLException;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.LongSupplier;
+
+/**
+ * 登录限流状态机（网页 + 游戏共享同一行计数，规格 §3.1/§3.2/§3.3/§3.4）。
+ * <p>
+ * <b>并发约定</b>：本类不做任何"先查后写覆盖"。账号级计数/锁定/挑战态/发信抢占全部落到
+ * {@link LoginThrottleMapper} 的单条条件原子 UPDATE 上；IP 维度用 Caffeine 的
+ * {@code asMap().compute} 做原子替换。因此并发命中同一账号时，计数不丢、最多只发一封信。
+ * <p>
+ * <b>时间来源</b>：一律取可注入的 {@link LongSupplier}（默认 {@link System#currentTimeMillis}，
+ * 单测用 {@link #setClock(LongSupplier)} 换成假时钟），可在秒级验证 30 分钟窗口 / 10 分钟锁定 /
+ * 60s 冷却 / 24h 日上限，不需要 sleep。
+ *
+ * @author Apleax
+ */
+@Slf4j
+@Managed
+public class LoginThrottleService {
+    private static final long DAY_MILLIS = 24 * 60 * 60 * 1000L;
+    private static final long MINUTE_MILLIS = 60 * 1000L;
+    private static final long SECOND_MILLIS = 1000L;
+
+    private final ILoginThrottleService throttleService;
+    private final ThrottleSettings settings;
+    private final LoadingCache<@NotNull String, AccountPO> accountCache;
+    private final Cache<@NotNull String, IpThrottleState> ipThrottleCache;
+    private final Cache<@NotNull String, IpSendQuota> ipSendQuotaCache;
+    private final LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
+    /**
+     * 时间来源：默认系统时钟，单测用 {@link #setClock(LongSupplier)} 注入假时钟（秒级验证 30 分钟窗口等）
+     */
+    private LongSupplier clock = System::currentTimeMillis;
+    /**
+     * 验证码邮件提交入口；生产走 {@link VerifyCodeUtil#sendAsync}，单测可替换以断言"只发一封"
+     */
+    private VerifyCodeSender verifyCodeSender = VerifyCodeUtil::sendAsync;
+
+    public LoginThrottleService(@Ds("DataBase") ILoginThrottleService throttleService,
+                                LoginThrottleProperties properties,
+                                @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
+                                @Inject("IpThrottleCache") Cache<@NotNull String, IpThrottleState> ipThrottleCache,
+                                @Inject("IpSendQuotaCache") Cache<@NotNull String, IpSendQuota> ipSendQuotaCache,
+                                @Inject("VerifyCode") LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache) {
+        this.throttleService = throttleService;
+        this.settings = from(properties);
+        this.accountCache = accountCache;
+        this.ipThrottleCache = ipThrottleCache;
+        this.ipSendQuotaCache = ipSendQuotaCache;
+        this.verifyCodeCache = verifyCodeCache;
+    }
+
+    /**
+     * 把配置映射成限流参数（单独抽出来，便于单测直接验证默认值与单位换算）
+     */
+    static ThrottleSettings from(LoginThrottleProperties properties) {
+        return new ThrottleSettings(
+                properties.enabled(),
+                properties.windowMinutes() * MINUTE_MILLIS,
+                properties.maxFailures(),
+                properties.lockMinutes() * MINUTE_MILLIS,
+                properties.verifyGraceMinutes() * MINUTE_MILLIS,
+                // 规格 §3.1 固定为 2：验证码通过后再错 2 次密码就锁 10 分钟（不在配置项里，避免被误调大）
+                2,
+                properties.codeResendSeconds() * SECOND_MILLIS,
+                properties.dailyLimitPerAccount(),
+                properties.dailyLimitPerIp(),
+                properties.ipWindowMinutes() * MINUTE_MILLIS,
+                properties.ipFailureThreshold(),
+                properties.ipCooldownMinutes() * MINUTE_MILLIS);
+    }
+
+    /**
+     * 单测注入假时钟（同包可见）
+     */
+    void setClock(LongSupplier clock) {
+        this.clock = clock == null ? System::currentTimeMillis : clock;
+    }
+
+    /**
+     * 单测替换邮件提交入口（同包可见）
+     */
+    void setVerifyCodeSender(VerifyCodeSender sender) {
+        this.verifyCodeSender = sender == null ? VerifyCodeUtil::sendAsync : sender;
+    }
+
+    private static String maskEmail(String email) {
+        if (email == null || email.isBlank()) return null;
+        int at = email.indexOf('@');
+        if (at <= 0) return "***";
+        return email.charAt(0) + "***" + email.substring(at);
+    }
+
+    private static long ceilSeconds(long millis) {
+        return Math.max(1L, Math.ceilDiv(millis, SECOND_MILLIS));
+    }
+
+    private static long ceilMinutes(long millis) {
+        return Math.max(1L, Math.ceilDiv(millis, MINUTE_MILLIS));
+    }
+
+    /**
+     * 判断异常链里是否有唯一键冲突（SQLState 23xxx）。并发首建行时用它区分"别人先插入了"和真实故障。
+     */
+    private static boolean isDuplicateKey(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof SQLException sqlEx) {
+                String state = sqlEx.getSQLState();
+                if (state != null && state.startsWith("23")) return true;
+            }
+            if (c.getCause() == c) break;
+        }
+        return false;
+    }
+
+    private LoginThrottleMapper mapper() {
+        // IRepository.getBaseMapper() 的静态返回类型是 BaseMapper<T>，实际实现（Solon 注入/单测 setBaseMapper）始终是 LoginThrottleMapper
+        return (LoginThrottleMapper) throttleService.getBaseMapper();
+    }
+
+    private LoginThrottlePO find(String account) {
+        return throttleService.getBaseMapper().selectOne(new LambdaQueryWrapper<LoginThrottlePO>()
+                .eq(LoginThrottlePO::getAccount, account));
+    }
+
+    /**
+     * 读行，并把"锁定已到期"的行按规格整行删除（含 fail_count，重新给 3 次机会）。
+     * <p>
+     * 删除同样带 {@code locked_until <= now} 守卫，并发下重复删除无副作用。
+     */
+    private LoginThrottlePO findFresh(String account, long now) {
+        LoginThrottlePO row = find(account);
+        if (row == null) return null;
+        Long lockedUntil = row.getLockedUntil();
+        if (lockedUntil != null && lockedUntil <= now) {
+            mapper().deleteExpiredLock(account, now);
+            return null;
+        }
+        return row;
+    }
+
+    private static boolean isChallengeRequired(LoginThrottlePO row) {
+        Boolean required = row.getChallengeRequired();
+        return required != null && required;
+    }
+
+    private static boolean isLocked(LoginThrottlePO row, long now) {
+        Long lockedUntil = row.getLockedUntil();
+        return lockedUntil != null && lockedUntil > now;
+    }
+
+    private boolean inGrace(LoginThrottlePO row, long now) {
+        Long verifiedUntil = row.getVerifiedUntil();
+        return isChallengeRequired(row) && verifiedUntil != null && verifiedUntil > now && !isLocked(row, now);
+    }
+
+    private String emailOf(String account) {
+        try {
+            AccountPO accountPO = accountCache.get(account);
+            return accountPO == null ? null : accountPO.getEmail();
+        } catch (RuntimeException e) {
+            log.debug("查询账号邮箱失败，account={}: {}", account, e.getMessage());
+            return null;
+        }
+    }
+
+    private long resendCooldownRemaining(LoginThrottlePO row, long now) {
+        Long sentAt = row.getChallengeSentAt();
+        if (sentAt == null) return 0L;
+        return Math.max(0L, settings.resendCooldownMillis() - (now - sentAt));
+    }
+
+    private long dailyAccountRemaining(LoginThrottlePO row, long now) {
+        Long windowStart = row.getSendWindowStart();
+        if (windowStart == null) return SECOND_MILLIS;
+        return Math.max(SECOND_MILLIS, windowStart + DAY_MILLIS - now);
+    }
+
+    private long ipSendWindowRemaining(String ip, long now) {
+        if (ip == null || ip.isBlank()) return SECOND_MILLIS;
+        IpSendQuota quota = ipSendQuotaCache.getIfPresent(ip);
+        if (quota == null) return SECOND_MILLIS;
+        return Math.max(SECOND_MILLIS, quota.windowStart() + DAY_MILLIS - now);
+    }
+
+    private static Map<String, Object> emailRetryData(String email, long retryAfterSeconds) {
+        Map<String, Object> data = new HashMap<>(4);
+        String masked = maskEmail(email);
+        if (masked != null) data.put("email", masked);
+        data.put("retryAfterSeconds", retryAfterSeconds);
+        return data;
+    }
+
+    private ApiException challengeRequiredError(String email, long retryAfterSeconds) {
+        Map<String, Object> data = emailRetryData(email, retryAfterSeconds);
+        data.put("codeSent", false);
+        return ApiException.withData(ErrorCode.LOGIN_CHALLENGE_REQUIRED, data);
+    }
+
+    private ApiException lockedError(long remainingMillis, String email) {
+        Map<String, Object> data = emailRetryData(email, ceilSeconds(remainingMillis));
+        return ApiException.withData(ErrorCode.LOGIN_LOCKED, data, ceilMinutes(remainingMillis));
+    }
+
+    private ApiException ipThrottledError(long remainingMillis) {
+        Map<String, Object> data = new HashMap<>(2);
+        data.put("retryAfterSeconds", ceilSeconds(remainingMillis));
+        return ApiException.withData(ErrorCode.LOGIN_IP_THROTTLED, data, ceilMinutes(remainingMillis));
+    }
+
+    private void assertIpNotCooling(String ip, long now) {
+        if (ip == null || ip.isBlank()) return;
+        IpThrottleState state = ipThrottleCache.getIfPresent(ip);
+        if (state == null) return;
+        long remaining = state.coolingRemaining(now);
+        if (remaining > 0) {
+            log.debug("IP 冷却中，ip={}，剩余 {}ms", ip, remaining);
+            throw ipThrottledError(remaining);
+        }
+    }
+
+    private void recordIpFailure(String ip, long now) {
+        if (ip == null || ip.isBlank()) return;
+        ipThrottleCache.asMap().compute(ip, (key, previous) -> {
+            IpThrottleState base = previous;
+            if (base == null || now - base.windowStart() >= settings.ipWindowMillis()) {
+                base = new IpThrottleState(now, 0, 0L);
+            }
+            int failures = base.failures() + 1;
+            long coolingUntil = base.coolingUntil();
+            if (failures >= settings.ipFailureLimit() && coolingUntil <= now) {
+                coolingUntil = now + settings.ipCooldownMillis();
+                log.warn("IP 密码失败达到阈值，进入冷却，ip={}，{}s 内 {} 次", ip,
+                        settings.ipWindowMillis() / SECOND_MILLIS, failures);
+            }
+            return new IpThrottleState(base.windowStart(), failures, coolingUntil);
+        });
+    }
+
+    /**
+     * 原子占用一次 IP 发信配额（24h 窗口），超限返回 false
+     */
+    private boolean tryAcquireIpSendQuota(String ip, long now) {
+        if (ip == null || ip.isBlank()) return true;
+        boolean[] allowed = new boolean[1];
+        ipSendQuotaCache.asMap().compute(ip, (key, previous) -> {
+            IpSendQuota base = previous;
+            if (base == null || now - base.windowStart() >= DAY_MILLIS) base = new IpSendQuota(now, 0);
+            if (base.count() >= settings.dailyIpLimit()) {
+                allowed[0] = false;
+                return base;
+            }
+            allowed[0] = true;
+            return new IpSendQuota(base.windowStart(), base.count() + 1);
+        });
+        return allowed[0];
+    }
+
+    /**
+     * 退还 IP 发信配额（提交失败时调用；只在同一 24h 窗口内退）
+     */
+    private void refundIpSendQuota(String ip, long now) {
+        if (ip == null || ip.isBlank()) return;
+        ipSendQuotaCache.asMap().computeIfPresent(ip, (key, previous) -> {
+            if (now - previous.windowStart() >= DAY_MILLIS || previous.count() <= 0) return previous;
+            return new IpSendQuota(previous.windowStart(), previous.count() - 1);
+        });
+    }
+
+    private String codeFor(String email) {
+        return verifyCodeCache.get(new VerifyCodeKey(email, VerifyCodeType.LOGIN)).getVerifyCode();
+    }
+
+    private boolean submit(String email, String code) {
+        try {
+            return verifyCodeSender.send(email, code);
+        } catch (RuntimeException e) {
+            log.warn("验证码邮件提交异常，email={}: {}", email, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 抢占账号的发信窗口并提交邮件：
+     * <ul>
+     *     <li>DB 原子 UPDATE 先抢 {@code challenge_sent_at}（同账号冷却内只放一封信）</li>
+     *     <li>再占 IP 的 24h 发信配额</li>
+     *     <li>提交失败退还两份计数，但保留冷却时间（失败后可重试，不消耗日上限）</li>
+     * </ul>
+     */
+    private SendResult tryClaimSend(String account, String email, String ip, long now) {
+        if (email == null || email.isBlank()) {
+            log.warn("账号无可用邮箱，无法发送登录验证码，account={}", account);
+            return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
+        }
+        int claimed = mapper().claimChallengeSend(account, now,
+                settings.resendCooldownMillis(), DAY_MILLIS, settings.dailyAccountLimit());
+        if (claimed == 0) {
+            LoginThrottlePO row = find(account);
+            if (row == null || !isChallengeRequired(row)) {
+                return new SendResult(SendOutcome.NOT_CHALLENGE, 0L);
+            }
+            long cooldown = resendCooldownRemaining(row, now);
+            if (cooldown > 0) return new SendResult(SendOutcome.COOLDOWN, cooldown);
+            return new SendResult(SendOutcome.DAILY_LIMIT, dailyAccountRemaining(row, now));
+        }
+        if (!tryAcquireIpSendQuota(ip, now)) {
+            mapper().refundDailySend(account, now, now);
+            return new SendResult(SendOutcome.DAILY_LIMIT, ipSendWindowRemaining(ip, now));
+        }
+        String code;
+        try {
+            code = codeFor(email);
+        } catch (RuntimeException e) {
+            log.warn("生成验证码失败，email={}: {}", email, e.getMessage());
+            mapper().refundDailySend(account, now, now);
+            refundIpSendQuota(ip, now);
+            return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
+        }
+        if (!submit(email, code)) {
+            mapper().refundDailySend(account, now, now);
+            refundIpSendQuota(ip, now);
+            return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
+        }
+        return new SendResult(SendOutcome.SENT, 0L);
+    }
+
+    /**
+     * 登录验密前的准入判定：IP 冷却 → 账号锁定 → 挑战态。
+     * <p>
+     * 只读 + 清理过期锁定；不改计数。锁定到期时整行删除，重新给 3 次机会（规格 §3.1）。
+     *
+     * @throws ApiException 429003（IP 冷却）/ 429002（账号锁定）/ 401012（需要邮箱验证码）
+     */
+    public void assertPasswordAttempt(String account, LoginDevice device, String ip) {
+        if (!settings.enabled() || account == null) return;
+        long now = clock.getAsLong();
+        assertIpNotCooling(ip, now);
+        LoginThrottlePO row = findFresh(account, now);
+        if (row == null) return;
+        if (isLocked(row, now)) {
+            throw lockedError(row.getLockedUntil() - now, emailOf(account));
+        }
+        if (!isChallengeRequired(row)) return;
+        // 挑战态：游戏端一律不验密（规格 §3.2），网页端仅在码通过后的 10 分钟宽限期内允许验密
+        if (device != LoginDevice.WEB || !inGrace(row, now)) {
+            throw challengeRequiredError(emailOf(account), resendCooldownRemaining(row, now));
+        }
+    }
+
+    /**
+     * 记录一次密码错误（密码已被验证为错），并按状态机返回错误码。
+     * <p>
+     * 本方法<b>总是</b>以 {@link ApiException} 结束：401005（普通失败）/ 401012（触发挑战）/ 429002（锁定）。
+     * 调用方直接让它冒泡即可，不要吞掉。
+     *
+     * @param account     账号
+     * @param device      设备类型；非 WEB 端第 3 次失败直接锁定，不进入挑战态
+     * @param ip          客户端 IP（可为空，仅用于 IP 冷却）
+     * @param accountType 登录方式（决定 401005 文案里的"邮箱/账号"）
+     */
+    public void recordPasswordFailure(String account, LoginDevice device, String ip, AccountType accountType) {
+        AccountType type = accountType == null ? AccountType.EMAIL : accountType;
+        if (account == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        if (!settings.enabled()) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        long now = clock.getAsLong();
+        LoginThrottlePO row = findFresh(account, now);
+        if (row != null && isChallengeRequired(row) && !inGrace(row, now)) {
+            // 防御：正常流程中 assertPasswordAttempt 已拦截；这里不计数，保持"不验密、不计数"
+            throw challengeRequiredError(emailOf(account), resendCooldownRemaining(row, now));
+        }
+        recordIpFailure(ip, now);
+        if (row != null && inGrace(row, now)) {
+            throw recordChallengeFailure(account, type, now);
+        }
+        int updated = mapper().incrementWindowFailure(account, now, settings.windowMillis());
+        if (updated == 0) {
+            boolean inserted = false;
+            try {
+                inserted = mapper().insertFirstFailure(account, now, ip) > 0;
+            } catch (RuntimeException e) {
+                if (!isDuplicateKey(e)) throw e;
+                // 并发下别人先建了行：退化为下一次累加
+            }
+            if (!inserted) mapper().incrementWindowFailure(account, now, settings.windowMillis());
+        }
+        LoginThrottlePO after = find(account);
+        int failCount = after == null || after.getFailCount() == null ? 1 : after.getFailCount();
+        if (device != null && device != LoginDevice.WEB && failCount >= settings.challengeFailures()) {
+            // 游戏端：不进入挑战态，直接锁 10 分钟
+            mapper().lockAfterWindowFailures(account, now, now + settings.lockMillis(),
+                    settings.challengeFailures());
+            LoginThrottlePO lockedRow = find(account);
+            long remaining = lockedRow != null && lockedRow.getLockedUntil() != null
+                    ? lockedRow.getLockedUntil() - now : settings.lockMillis();
+            throw lockedError(remaining, emailOf(account));
+        }
+        if (failCount >= settings.challengeFailures()) {
+            mapper().markChallengeRequired(account, now);
+            String email = emailOf(account);
+            boolean codeSent = false;
+            long retryAfterSeconds = 0L;
+            if (email != null) {
+                SendResult send = tryClaimSend(account, email, ip, now);
+                codeSent = send.outcome() == SendOutcome.SENT;
+                retryAfterSeconds = switch (send.outcome()) {
+                    case SENT -> ceilSeconds(settings.resendCooldownMillis());
+                    case COOLDOWN, SEND_FAILED, DAILY_LIMIT -> ceilSeconds(send.retryAfterSeconds());
+                    case NOT_CHALLENGE -> 0L;
+                };
+                if (!codeSent) {
+                    log.warn("挑战态自动发信未送出，account={}，原因={}", account, send.outcome());
+                }
+            }
+            Map<String, Object> data = emailRetryData(email, retryAfterSeconds);
+            data.put("codeSent", codeSent);
+            throw ApiException.withData(ErrorCode.LOGIN_CHALLENGE_REQUIRED, data);
+        }
+        throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+    }
+
+    /**
+     * 兼容游戏端（只会用邮箱登录）的三参重载
+     */
+    public void recordPasswordFailure(String account, LoginDevice device, String ip) {
+        recordPasswordFailure(account, device, ip, AccountType.EMAIL);
+    }
+
+    /**
+     * 验证码通过后的密码失败：with_code_fail_count += 1，达到阈值锁定 10 分钟并清挑战态
+     */
+    private ApiException recordChallengeFailure(String account, AccountType type, long now) {
+        int updated = mapper().incrementWithCodeFailure(account, now);
+        LoginThrottlePO after = find(account);
+        if (after == null) {
+            // 行在并发中被删除（成功登录/重置解锁）：按普通失败处理，交给上层用 401005
+            return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        }
+        if (isLocked(after, now)) {
+            // 并发下别的请求已经锁定，直接报锁定
+            return lockedError(after.getLockedUntil() - now, emailOf(account));
+        }
+        if (!isChallengeRequired(after)) {
+            return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        }
+        int codeFails = after.getWithCodeFailCount() == null ? 0 : after.getWithCodeFailCount();
+        if (codeFails >= settings.withCodeMaxFailures()) {
+            mapper().lockAfterChallengeFailures(account, now, now + settings.lockMillis(),
+                    settings.withCodeMaxFailures());
+            LoginThrottlePO lockedRow = find(account);
+            long remaining = lockedRow != null && lockedRow.getLockedUntil() != null
+                    ? lockedRow.getLockedUntil() - now : settings.lockMillis();
+            return lockedError(remaining, emailOf(account));
+        }
+        if (updated == 0) {
+            // 宽限期刚好过期（或状态被并发改写）：不再允许直接验密，回到挑战态
+            return challengeRequiredError(emailOf(account), resendCooldownRemaining(after, now));
+        }
+        return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+    }
+
+    /**
+     * 校验登录验证码；通过后置 10 分钟宽限并把 with_code_fail_count 清零。
+     * <p>
+     * 非挑战态下出现 verify_code 时直接忽略（规格 §3.1"忽略"），不消耗验证码、不报错。
+     *
+     * @throws ApiException 404003（验证码错误 / 过期 / 已消费）
+     */
+    public void recordChallengeVerified(String account, String email, String verifyCode) {
+        if (!settings.enabled() || account == null) return;
+        long now = clock.getAsLong();
+        LoginThrottlePO row = findFresh(account, now);
+        if (row == null || !isChallengeRequired(row)) return;
+        if (isLocked(row, now)) return;
+        String effectiveEmail = email == null || email.isBlank() ? emailOf(account) : email;
+        if (effectiveEmail == null) throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
+        if (VerifyCodeUtil.checkVerifyCode(verifyCodeCache,
+                new VerifyCodeKey(effectiveEmail, VerifyCodeType.LOGIN), verifyCode)) {
+            throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
+        }
+        long verifiedUntil = now + settings.challengeGraceMillis();
+        int updated = mapper().markChallengeVerified(account, now, verifiedUntil);
+        if (updated == 0) {
+            log.debug("验证码通过但挑战态已在并发中被解除，account={}", account);
+        }
+    }
+
+    /**
+     * 登录成功：删除该行（清零窗口计数、挑战态与锁定）
+     */
+    public void recordSuccess(String account) {
+        if (account == null) return;
+        deleteRow(account);
+    }
+
+    /**
+     * 重置密码成功等场景的解锁 + 清零（T10 钩子，由整合阶段在 ResetPasswordServiceImpl 成功路径调用）
+     */
+    public void clear(String account) {
+        if (account == null) return;
+        deleteRow(account);
+    }
+
+    private void deleteRow(String account) {
+        int deleted = throttleService.getBaseMapper().delete(
+                new LambdaQueryWrapper<LoginThrottlePO>().eq(LoginThrottlePO::getAccount, account));
+        if (deleted > 0) log.debug("登录限流行已清除，account={}", account);
+    }
+
+    /**
+     * 账号当前是否在挑战态（未锁定）。用于重发验证码前的准入判定。
+     */
+    public boolean isChallengeActive(String account) {
+        if (!settings.enabled() || account == null) return false;
+        long now = clock.getAsLong();
+        LoginThrottlePO row = findFresh(account, now);
+        if (row == null) return false;
+        return isChallengeRequired(row) && !isLocked(row, now);
+    }
+
+    /**
+     * 重发登录验证码（T9 入口，规格 §5.3）。
+     *
+     * @param account 账号
+     * @param email   邮箱（用于生成/发送验证码）
+     * @return 是否真的提交了一封邮件
+     * @throws ApiException 401005（账号不存在，由调用方判定）/ 401012（非挑战态）/ 429002（锁定）/ 429001（60s 冷却）/ 429003（超日限）/ 503001（发送失败）
+     */
+    public boolean issueChallenge(String account, String email) {
+        return issueChallenge(account, email, null);
+    }
+
+    /**
+     * 重发登录验证码（带客户端 IP，用于 30 封/IP 的日上限）。
+     */
+    public boolean issueChallenge(String account, String email, String ip) {
+        if (account == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
+        long now = clock.getAsLong();
+        if (!settings.enabled()) throw challengeRequiredError(email, 0L);
+        LoginThrottlePO row = findFresh(account, now);
+        if (row == null || !isChallengeRequired(row)) {
+            throw challengeRequiredError(email, 0L);
+        }
+        if (isLocked(row, now)) {
+            throw lockedError(row.getLockedUntil() - now, email != null ? email : emailOf(account));
+        }
+        String effectiveEmail = email == null || email.isBlank() ? emailOf(account) : email;
+        SendResult send = tryClaimSend(account, effectiveEmail, ip, now);
+        return switch (send.outcome()) {
+            case SENT -> true;
+            case COOLDOWN -> throw ApiException.withData(ErrorCode.VERIFY_CODE_FREQUENT,
+                    ceilSeconds(send.retryAfterSeconds()));
+            case DAILY_LIMIT -> throw ApiException.withData(ErrorCode.LOGIN_IP_THROTTLED,
+                    Map.of("retryAfterSeconds", ceilSeconds(send.retryAfterSeconds())),
+                    ceilMinutes(send.retryAfterSeconds()));
+            case NOT_CHALLENGE -> throw challengeRequiredError(email, 0L);
+            case SEND_FAILED -> throw ApiException.of(ErrorCode.MAIL_SEND_FAILED);
+        };
+    }
+
+    /**
+     * 邮件提交入口（单测替换点）
+     */
+    @FunctionalInterface
+    public interface VerifyCodeSender {
+        /**
+         * @return 是否成功提交发送（不代表已投递）
+         */
+        boolean send(String email, String verifyCode);
+    }
+
+    private enum SendOutcome {
+        /**
+         * 已提交一封
+         */
+        SENT,
+        /**
+         * 60s 冷却中
+         */
+        COOLDOWN,
+        /**
+         * 账号或 IP 的 24h 日上限
+         */
+        DAILY_LIMIT,
+        /**
+         * 非挑战态
+         */
+        NOT_CHALLENGE,
+        /**
+         * 生成或提交失败
+         */
+        SEND_FAILED
+    }
+
+    private record SendResult(SendOutcome outcome, long retryAfterSeconds) {
+    }
+
+    /**
+     * 限流参数（由配置映射；单测通过 {@link #from(LoginThrottleProperties)} 间接验证）
+     */
+    record ThrottleSettings(
+            boolean enabled,
+            long windowMillis,
+            int challengeFailures,
+            long lockMillis,
+            long challengeGraceMillis,
+            int withCodeMaxFailures,
+            long resendCooldownMillis,
+            int dailyAccountLimit,
+            int dailyIpLimit,
+            long ipWindowMillis,
+            int ipFailureLimit,
+            long ipCooldownMillis) {
+    }
+}
