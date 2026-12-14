@@ -11,7 +11,6 @@ import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
-import org.noear.solon.data.annotation.Transaction;
 import xyz.apleax.ALogin.BO.LoginBO;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
@@ -63,8 +62,12 @@ public class LoginServiceImpl {
      * <p>
      * device 是 Sa-Token 的设备（终端）维度，不是登录凭证类型：{@code is-concurrent=false} 时只顶掉同 device
      * 的旧会话。登录方式（email/account/...）写入 Token-Session 的 loginMethod，仅作审计。
+     * <p>
+     * 刻意<b>不加</b> {@code @Transaction}（规格 §3.6/T0）：失败登录抛 {@link ApiException} 会被 Solon 事务回滚，
+     * 导致限流计数类写入丢失；且事务从首次 DB 访问起持有连接直到方法结束，包含 Argon2（约 300ms）时
+     * 20 个连接会被打满（压测 c=50 出现 active=20/waiting=27 → 500001）。方法内独立的写入只有 lastLoginIp
+     * 与 pepper 升级两条单条 UPDATE，本身各自原子。
      */
-    @Transaction
     public SaTokenInfo login(LoginBO loginBO, String token) {
         if (loginBO == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
         AccountType accountType = loginBO.getAccount_type();

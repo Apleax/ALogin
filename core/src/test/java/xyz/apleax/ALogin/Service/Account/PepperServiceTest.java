@@ -1,0 +1,298 @@
+package xyz.apleax.ALogin.Service.Account;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import xyz.apleax.ALogin.POJO.PepperFile;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * T3：PepperService 的加载/校验/语义/轮换/保留/丢失保护
+ * <p>
+ * 覆盖规格 §8.2 pepper 场景 1、6、7、8、9、10、11（1 由注册流程覆盖，此处覆盖文件侧语义）。
+ * 测试全部使用 {@link TempDir}，不污染仓库；账号计数通过 {@link PepperService.AccountCounter} 探针注入。
+ *
+ * @author Apleax
+ */
+class PepperServiceTest {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final long DAY_MS = Duration.ofDays(1).toMillis();
+    private static final String SECRET_A = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    private static final String SECRET_B = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+
+    @TempDir
+    Path tempDir;
+
+    private Path file;
+
+    @BeforeEach
+    void setUp() {
+        file = tempDir.resolve("peppers.json");
+    }
+
+    // ===== 读取语义 =====
+
+    @Test
+    void exposesCurrentSecretAndKnownVersions() throws IOException {
+        writeFile(2, Map.of(1, version(SECRET_A, now()), 2, version(SECRET_B, now())));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        service.start();
+
+        assertEquals(2, service.current());
+        assertTrue(service.isKnown(1));
+        assertTrue(service.isKnown(2));
+        assertFalse(service.isKnown(3));
+        assertNull(service.secret(3), "未知版本必须返回 null（调用方据此抛 401014）");
+        assertEquals(32, service.secret(2).length, "secret 解出来必须是 32 字节");
+        assertArrayEquals(hexToBytes(SECRET_B), service.secret(2));
+        assertArrayEquals(hexToBytes(SECRET_B), service.currentSecret());
+    }
+
+    // ===== 新库无文件：自动建 v1（§8.2#8） =====
+
+    @Test
+    void createsVersionOneWhenFileMissingAndNoPepperAccounts() throws IOException {
+        CountingCounter counter = new CountingCounter(0);
+        PepperService service = new PepperService(true, file, counter);
+        service.start();
+
+        assertEquals(1, service.current());
+        assertTrue(service.isKnown(1));
+        assertNotNull(service.secret(1));
+        assertEquals(32, service.secret(1).length);
+        assertEquals(1, counter.allCalls, "建 v1 前必须查一次库（pepper_version IS NOT NULL）");
+
+        PepperFile persisted = MAPPER.readValue(Files.readString(file, StandardCharsets.UTF_8), PepperFile.class);
+        assertEquals(1, persisted.current());
+        assertEquals(64, persisted.versions().get(1).secret().length(), "secret 必须是 64 位 hex（32 字节）");
+        assertTrue(Files.exists(tempDir.resolve("peppers.json.lock")), "轮换/写入必须使用同目录文件锁");
+    }
+
+    // ===== 坏文件 fail-fast（§8.2#11） =====
+
+    @Test
+    void rejectsFileWithoutCurrentVersion() throws IOException {
+        writeRaw("{\"current\":2,\"versions\":{\"1\":{\"secret\":\"" + SECRET_A + "\",\"createdAt\":1}}}");
+        assertStartupRejected();
+    }
+
+    @Test
+    void rejectsFileWithNonHexSecret() throws IOException {
+        writeRaw("{\"current\":1,\"versions\":{\"1\":{\"secret\":\"zz11\",\"createdAt\":1}}}");
+        assertStartupRejected();
+    }
+
+    @Test
+    void rejectsFileWithTooShortSecret() throws IOException {
+        // 32 位 hex = 16 字节 < 32 字节
+        writeRaw("{\"current\":1,\"versions\":{\"1\":{\"secret\":\"" + "ab".repeat(16) + "\",\"createdAt\":1}}}");
+        assertStartupRejected();
+    }
+
+    @Test
+    void rejectsFileWithInvalidCreatedAt() throws IOException {
+        writeRaw("{\"current\":1,\"versions\":{\"1\":{\"secret\":\"" + SECRET_A + "\",\"createdAt\":0}}}");
+        assertStartupRejected();
+    }
+
+    @Test
+    void rejectsFileWithoutVersions() throws IOException {
+        writeRaw("{\"current\":1,\"versions\":{}}");
+        assertStartupRejected();
+    }
+
+    @Test
+    void rejectsMalformedJson() throws IOException {
+        writeRaw("{ not json ");
+        assertStartupRejected();
+    }
+
+    // ===== 文件丢失保护（§8.2#7） =====
+
+    @Test
+    void refusesStartupWhenFileMissingButAccountsHavePepperVersion() {
+        CountingCounter counter = new CountingCounter(7);
+        PepperService service = new PepperService(true, file, counter);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, service::start);
+        assertTrue(error.getMessage().contains("peppers.json"), "错误信息必须给出文件路径：" + error.getMessage());
+        assertTrue(error.getMessage().contains("7"), "错误信息必须给出受影响账号数：" + error.getMessage());
+        assertFalse(Files.exists(file), "拒绝启动时不得创建新文件");
+    }
+
+    @Test
+    void disabledServiceAlsoRefusesStartupWhenFileMissingButAccountsHavePepperVersion() {
+        // 回滚场景下开关为 false，但库中已有 pepper 账号：文件不能悄悄重建，必须拒绝启动
+        PepperService service = new PepperService(false, file, new CountingCounter(3));
+        assertThrows(IllegalStateException.class, service::start);
+        assertFalse(Files.exists(file));
+    }
+
+    @Test
+    void disabledServiceCreatesVersionOneForFreshDatabase() throws IOException {
+        PepperService service = new PepperService(false, file, new CountingCounter(0));
+        service.start();
+        assertTrue(Files.exists(file));
+        assertEquals(1, service.current());
+    }
+
+    // ===== enabled=false 语义（§3.5 回滚安全） =====
+
+    @Test
+    void disabledServiceStillVerifiesExistingPepperVersions() throws IOException {
+        long old = now() - Duration.ofDays(31).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, old), 2, version(SECRET_B, old)));
+        String before = Files.readString(file, StandardCharsets.UTF_8);
+        PepperService service = new PepperService(false, file, new CountingCounter(0));
+        service.start();
+
+        // 关闭时不轮换：current 保持 2，文件不被改写
+        assertEquals(2, service.current());
+        assertEquals(before, Files.readString(file, StandardCharsets.UTF_8), "enabled=false 不得改写 peppers.json");
+        assertTrue(service.isKnown(2));
+        assertArrayEquals(hexToBytes(SECRET_A), service.secret(1));
+    }
+
+    // ===== 轮换（§8.2#9） =====
+
+    @Test
+    void rotatesWhenCurrentVersionIsOlderThanThirtyDays() throws IOException {
+        long old = now() - Duration.ofDays(31).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, old), 2, version(SECRET_B, old)));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        service.start();
+
+        assertEquals(3, service.current(), "current 满 30 天必须轮换出新版本 3");
+        assertTrue(service.isKnown(1), "旧版本在 180 天保留期内必须仍然可验证");
+        assertTrue(service.isKnown(2));
+        assertArrayEquals(hexToBytes(SECRET_A), service.secret(1));
+
+        PepperFile persisted = MAPPER.readValue(Files.readString(file, StandardCharsets.UTF_8), PepperFile.class);
+        assertEquals(3, persisted.current());
+        assertTrue(persisted.versions().containsKey(1));
+        assertTrue(persisted.versions().containsKey(2));
+        assertNotEquals(SECRET_A, persisted.versions().get(3).secret());
+        assertEquals(64, persisted.versions().get(3).secret().length());
+    }
+
+    @Test
+    void doesNotRotateWhenCurrentVersionIsFresh() throws IOException {
+        writeFile(2, Map.of(1, version(SECRET_A, now()), 2, version(SECRET_B, now())));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        service.start();
+
+        assertEquals(2, service.current());
+        assertFalse(service.isKnown(3));
+    }
+
+    // ===== 保留清理（§8.2#10） =====
+
+    @Test
+    void removesExpiredVersionAndQueriesAccountCount() throws IOException {
+        long expired = now() - Duration.ofDays(181).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, expired), 2, version(SECRET_B, now())));
+        CountingCounter counter = new CountingCounter(0);
+        counter.withVersionCount(1, 7);
+        PepperService service = new PepperService(true, file, counter);
+        service.start();
+
+        assertEquals(2, service.current());
+        assertFalse(service.isKnown(1), "超过 180 天的非 current 版本必须被移除");
+        assertTrue(service.isKnown(2));
+        assertNull(service.secret(1));
+        assertEquals(1, counter.versionCalls.getOrDefault(1, 0), "移除前必须查一次使用该版本的账号数");
+
+        PepperFile persisted = MAPPER.readValue(Files.readString(file, StandardCharsets.UTF_8), PepperFile.class);
+        assertFalse(persisted.versions().containsKey(1), "过期版本必须从文件中移除");
+    }
+
+    @Test
+    void rotatesAndThenRemovesOldCurrentWhenItIsAlsoExpired() throws IOException {
+        // current 已 200 天未更新：先轮换出新版本，旧 current 变成非 current 且超过 180 天，被保留期清理移除
+        long old = now() - Duration.ofDays(200).toMillis();
+        writeFile(1, Map.of(1, version(SECRET_A, old)));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        service.start();
+
+        assertEquals(2, service.current());
+        assertFalse(service.isKnown(1), "超过 180 天的旧 current 在轮换后必须被移除（对应 401014）");
+        assertTrue(service.isKnown(2));
+    }
+
+    // ===== 工具 =====
+
+    private long now() {
+        return System.currentTimeMillis();
+    }
+
+    private static PepperFile.PepperVersion version(String secret, long createdAt) {
+        return new PepperFile.PepperVersion(secret, createdAt);
+    }
+
+    private void writeFile(int current, Map<Integer, PepperFile.PepperVersion> versions) throws IOException {
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, MAPPER.writerWithDefaultPrettyPrinter()
+                .writeValueAsString(new PepperFile(current, versions)), StandardCharsets.UTF_8);
+    }
+
+    private void writeRaw(String json) throws IOException {
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, json, StandardCharsets.UTF_8);
+    }
+
+    private void assertStartupRejected() {
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        assertThrows(IllegalStateException.class, service::start, "坏文件必须 fail-fast 拒绝启动");
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        return java.util.HexFormat.of().parseHex(hex);
+    }
+
+    /**
+     * 可注入的计数探针：模拟 {@code SELECT COUNT(*)}，并记录调用次数
+     */
+    private static final class CountingCounter implements PepperService.AccountCounter {
+        private final long allValue;
+        private final Map<Integer, Long> versionValues = new HashMap<>();
+        private final Map<Integer, Integer> versionCalls = new HashMap<>();
+        private int allCalls;
+
+        private CountingCounter(long allValue) {
+            this.allValue = allValue;
+        }
+
+        void withVersionCount(int version, long count) {
+            versionValues.put(version, count);
+        }
+
+        @Override
+        public long countAll() {
+            allCalls++;
+            return allValue;
+        }
+
+        @Override
+        public long countByVersion(int version) {
+            versionCalls.merge(version, 1, Integer::sum);
+            return versionValues.getOrDefault(version, 0L);
+        }
+    }
+}
