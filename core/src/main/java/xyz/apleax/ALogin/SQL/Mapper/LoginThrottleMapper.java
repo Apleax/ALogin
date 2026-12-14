@@ -90,7 +90,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
             UPDATE login_throttle
                SET with_code_fail_count = with_code_fail_count + 1, updated_at = #{now}
              WHERE account = #{account}
-               AND challenge_required = 1
+               AND challenge_required = TRUE
                AND verified_until > #{now}
                AND (locked_until IS NULL OR locked_until <= #{now})
             """)
@@ -118,7 +118,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
             UPDATE login_throttle
                SET verified_until = #{verifiedUntil}, with_code_fail_count = 0, updated_at = #{now}
              WHERE account = #{account}
-               AND challenge_required = 1
+               AND challenge_required = TRUE
                AND (locked_until IS NULL OR locked_until <= #{now})
             """)
     int markChallengeVerified(@Param("account") String account,

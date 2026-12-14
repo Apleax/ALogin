@@ -417,9 +417,11 @@ public class LoginThrottleService {
             mapper().lockAfterWindowFailures(account, now, now + settings.lockMillis(),
                     settings.challengeFailures());
             LoginThrottlePO lockedRow = find(account);
-            long remaining = lockedRow != null && lockedRow.getLockedUntil() != null
-                    ? lockedRow.getLockedUntil() - now : settings.lockMillis();
-            throw lockedError(remaining, emailOf(account));
+            if (lockedRow != null && lockedRow.getLockedUntil() != null && lockedRow.getLockedUntil() > now) {
+                throw lockedError(lockedRow.getLockedUntil() - now, emailOf(account));
+            }
+            // 行在并发中被清零/删除（例如同一瞬间重置密码）：这次失败按普通失败返回
+            throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
         }
         if (failCount >= settings.challengeFailures()) {
             mapper().markChallengeRequired(account, now);
@@ -474,9 +476,11 @@ public class LoginThrottleService {
             mapper().lockAfterChallengeFailures(account, now, now + settings.lockMillis(),
                     settings.withCodeMaxFailures());
             LoginThrottlePO lockedRow = find(account);
-            long remaining = lockedRow != null && lockedRow.getLockedUntil() != null
-                    ? lockedRow.getLockedUntil() - now : settings.lockMillis();
-            return lockedError(remaining, emailOf(account));
+            if (lockedRow != null && lockedRow.getLockedUntil() != null && lockedRow.getLockedUntil() > now) {
+                return lockedError(lockedRow.getLockedUntil() - now, emailOf(account));
+            }
+            // 行在并发中被清零/删除：这次失败按普通失败返回
+            return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
         }
         if (updated == 0) {
             // 宽限期刚好过期（或状态被并发改写）：不再允许直接验密，回到挑战态
