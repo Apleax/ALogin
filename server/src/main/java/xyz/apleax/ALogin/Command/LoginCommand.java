@@ -309,39 +309,37 @@ public class LoginCommand extends Command implements LifecycleBean {
 
     /**
      * 把限流/pepper 的错误码映射成规格 §3.2 的游戏内中文提示。
-     * <p>
-     * 401012 → 该账号需要在网页完成验证后再登录；429002 → 账号已锁定，请 X 分钟后重试，或到网页重置密码；
-     * 429003/429004 → 登录请求过多，请稍后再试；401014 → 你已长时间未登录，请先到网页重置密码；
-     * 401005 → 邮箱或密码错误。
      *
      * @return {@code true} 表示已识别并提示；{@code false} 表示未识别的错误码，交由外层兜底
      */
     private boolean sendApiFailure(Player player, ApiException e) {
-        switch (e.errorCode()) {
-            case LOGIN_CHALLENGE_REQUIRED -> {
-                player.sendMessage("该账号需要在网页完成验证后再登录");
-                return true;
-            }
-            case LOGIN_LOCKED -> {
-                player.sendMessage("账号已锁定，请 " + ceilRetryMinutes(e.data()) + " 分钟后重试，或到网页重置密码");
-                return true;
-            }
-            case LOGIN_IP_THROTTLED, LOGIN_BUSY -> {
-                player.sendMessage("登录请求过多，请稍后再试");
-                return true;
-            }
-            case PEPPER_VERSION_EXPIRED -> {
-                player.sendMessage("你已长时间未登录，请先到网页重置密码");
-                return true;
-            }
-            case CREDENTIAL_MISMATCH -> {
-                player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误");
-                return true;
-            }
-            default -> {
-                return false;
-            }
-        }
+        String message = gameFailureMessage(e.errorCode(), e.data());
+        if (message == null) return false;
+        player.sendMessage(message);
+        return true;
+    }
+
+    /**
+     * 游戏端失败文案的纯函数（包级可见，供单测直接断言；不改变 {@link #sendApiFailure} 的行为与文本）。
+     * <p>
+     * 文案逐字取规格 §3.2：401012「该账号需要在网页完成验证后再登录」；
+     * 429002「账号已锁定，请 X 分钟后重试，或到网页重置密码」（X 由 {@code data.retryAfterSeconds} 向上取整，至少 1）；
+     * 429003/429004「登录请求过多，请稍后再试」；401014「你已长时间未登录，请先到网页重置密码」；
+     * 401005「邮箱或密码错误」。
+     *
+     * @param code 业务错误码
+     * @param data 异常携带的数据（429002 需要其中的 {@code retryAfterSeconds}；可为 null 或非 Map）
+     * @return 提示文案；未识别的错误码返回 {@code null}
+     */
+    static String gameFailureMessage(ErrorCode code, Object data) {
+        return switch (code) {
+            case LOGIN_CHALLENGE_REQUIRED -> "该账号需要在网页完成验证后再登录";
+            case LOGIN_LOCKED -> "账号已锁定，请 " + ceilRetryMinutes(data) + " 分钟后重试，或到网页重置密码";
+            case LOGIN_IP_THROTTLED, LOGIN_BUSY -> "登录请求过多，请稍后再试";
+            case PEPPER_VERSION_EXPIRED -> "你已长时间未登录，请先到网页重置密码";
+            case CREDENTIAL_MISMATCH -> AccountType.EMAIL.getValue() + "或密码错误";
+            default -> null;
+        };
     }
 
     /**
