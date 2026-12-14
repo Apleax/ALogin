@@ -24,14 +24,19 @@ import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Config.PermissionProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
+import xyz.apleax.ALogin.Error.ApiException;
+import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.PepperService;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
+import xyz.apleax.ALogin.Util.RandomStringUtils;
 import xyz.apleax.ALogin.Util.TransferAddress;
 
 import java.net.InetSocketAddress;
@@ -66,12 +71,16 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
     private final EncryptorSelector selector;
+    private final PepperService pepper;
+    private final Argon2Gate argon2Gate;
 
     public LoginCommand(@Ds("DataBase") IAccountService accountService,
                         @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                         @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
                         @Inject("Algorithm") PasswordEncryptor encryptor,
                         EncryptorSelector selector,
+                        PepperService pepper,
+                        Argon2Gate argon2Gate,
                         PremiumAssertionService assertionService,
                         PermissionService permissionService) {
         super("login", "l");
@@ -81,6 +90,8 @@ public class LoginCommand extends Command implements LifecycleBean {
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
         this.selector = selector;
+        this.pepper = pepper;
+        this.argon2Gate = argon2Gate;
 
         setDefaultExecutor((sender, _) -> sender.sendMessage("用法: /l <邮箱> <密码>"));
 
@@ -157,21 +168,45 @@ public class LoginCommand extends Command implements LifecycleBean {
             player.sendMessage(AccountType.EMAIL.getValue() + "不存在");
             return;
         }
-        PasswordEncryptor actualEncryptor = encryptor;
+        Integer pepperVersion = accountPO.getPepperVersion();
+        if (pepperVersion != null && !pepper.isKnown(pepperVersion)) {
+            player.sendMessage("你已长时间未登录，请先到网页重置密码");
+            return;
+        }
+        // 只要账号记录了 pepper 版本就必须用文件里的 secret 验证（与 enabled 开关无关，回滚安全见规格 §3.5）
+        byte[] pepperSecret = pepperVersion == null ? null : pepper.secret(pepperVersion);
+
+        PasswordEncryptor validator = encryptor;
         String storedAlgorithm = accountPO.getAlgorithm();
         if (storedAlgorithm != null && !storedAlgorithm.isBlank()) {
-            actualEncryptor = selector.select(storedAlgorithm);
-            if (actualEncryptor == null) {
+            validator = selector.select(storedAlgorithm);
+            if (validator == null) {
                 log.error("账号 [{}] 使用的加密算法 [{}] 已不可用", account, storedAlgorithm);
                 player.sendMessage("该账号使用的加密算法已失效，请联系管理员");
                 return;
             }
         }
-        String passwordHex = actualEncryptor.encrypt(passwordStr, accountPO.getSalt());
+        String passwordHex;
+        try {
+            PasswordEncryptor chosen = validator;
+            byte[] secret = pepperSecret;
+            passwordHex = secret == null
+                    ? argon2Gate.call(() -> chosen.encrypt(passwordStr, accountPO.getSalt()))
+                    : argon2Gate.call(() -> chosen.encrypt(passwordStr, accountPO.getSalt(), secret));
+        } catch (ApiException e) {
+            if (e.errorCode() == ErrorCode.LOGIN_BUSY) {
+                player.sendMessage("登录请求过多，请稍后再试");
+                return;
+            }
+            throw e;
+        }
         if (!accountPO.getPassword().equals(passwordHex)) {
             player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误");
             return;
         }
+        // 密码正确：pepper 懒升级（与网页登录同一规则，写库失败只 WARN）
+        upgradePepperIfNeeded(account, passwordStr, pepperVersion, storedAlgorithm);
+
         SaTokenContextMockUtil.setMockContext();
         try {
             StpUtil.login(account, LoginDevice.GAME.getKey());
@@ -200,6 +235,62 @@ public class LoginCommand extends Command implements LifecycleBean {
             player.getPlayerConnection().transfer(transfer.host(), transfer.port());
         } finally {
             SaTokenContextMockUtil.clearContext();
+        }
+    }
+
+    /**
+     * 游戏端 pepper 懒升级（T4）：与网页登录同一规则——旧哈希用 current secret 重算，单条 UPDATE 写
+     * password/salt/algorithm/pepper_version 并失效 AccountCache；写库失败只 WARN，本次登录照常。
+     * <p>
+     * 注意：本方法不做限流状态机（属整合阶段），升级的第二次哈希重新获取 Argon2 闸门许可。
+     */
+    private void upgradePepperIfNeeded(String account, String passwordStr, Integer pepperVersion,
+                                       String storedAlgorithm) {
+        if (!pepper.enabled()) return;
+        int currentVersion = pepper.current();
+        if (pepperVersion != null && pepperVersion == currentVersion
+                && "ARGON2".equalsIgnoreCase(storedAlgorithm)) {
+            return;
+        }
+        PasswordEncryptor argon2 = selector.select("ARGON2");
+        if (argon2 == null) {
+            log.warn("游戏端 pepper 升级跳过：未注册 Argon2 加密器，account={}", account);
+            return;
+        }
+        byte[] currentSecret = pepper.secret(currentVersion);
+        if (currentSecret == null) {
+            log.warn("游戏端 pepper 升级跳过：current 版本 {} 的 secret 不存在，account={}", currentVersion, account);
+            return;
+        }
+        String newSalt = RandomStringUtils.generateLowerUpper(32);
+        String newHash;
+        try {
+            newHash = argon2Gate.call(() -> argon2.encrypt(passwordStr, newSalt, currentSecret));
+        } catch (ApiException e) {
+            if (e.errorCode() == ErrorCode.LOGIN_BUSY) {
+                log.warn("游戏端 pepper 升级重哈希排队超时，本次跳过升级仍允许登录，account={}", account);
+                return;
+            }
+            throw e;
+        } catch (RuntimeException e) {
+            log.warn("游戏端 pepper 升级重哈希失败，本次跳过升级，account={}: {}", account, e.toString());
+            return;
+        }
+        try {
+            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
+                    .set(AccountPO::getPassword, newHash)
+                    .set(AccountPO::getSalt, newSalt)
+                    .set(AccountPO::getAlgorithm, "ARGON2")
+                    .set(AccountPO::getPepperVersion, currentVersion)
+                    .eq(AccountPO::getAccount, account));
+            if (!updated) {
+                log.warn("游戏端 pepper 升级写库未命中账号，account={}", account);
+                return;
+            }
+            accountCache.invalidate(account);
+            log.info("游戏端账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
+        } catch (RuntimeException e) {
+            log.warn("游戏端 pepper 升级写库失败，本次仍允许登录（下次登录重试），account={}: {}", account, e.toString());
         }
     }
 

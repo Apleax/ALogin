@@ -37,16 +37,22 @@ public class ResetPasswordServiceImpl {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
+    private final PepperService pepper;
+    private final Argon2Gate argon2Gate;
 
     public ResetPasswordServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
-            @Inject("Algorithm") PasswordEncryptor encryptor) {
+            @Inject("Algorithm") PasswordEncryptor encryptor,
+            PepperService pepper,
+            Argon2Gate argon2Gate) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
+        this.pepper = pepper;
+        this.argon2Gate = argon2Gate;
     }
 
     /**
@@ -64,15 +70,39 @@ public class ResetPasswordServiceImpl {
         if (checkVerifyCode(new VerifyCodeKey(email, VerifyCodeType.RESET_PASSWORD), verify_code))
             throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
 
+        // 重置：启用 pepper 时用 current secret 计算哈希并写版本；关闭时写 NULL（与规格 §3.5 一致）
+        int pepperVersion = -1;
+        byte[] pepperSecret = null;
+        if (pepper.enabled()) {
+            int currentVersion = pepper.current();
+            byte[] secret = pepper.secret(currentVersion);
+            if (secret == null) {
+                log.warn("pepper current 版本 {} 的 secret 缺失，本次重置不写 pepper，email={}", currentVersion, email);
+            } else {
+                pepperVersion = currentVersion;
+                pepperSecret = secret;
+            }
+        }
+
         String salt = RandomStringUtils.generateLowerUpper(32);
-        String password = encryptor.encrypt(new_password, salt);
+        byte[] hashSecret = pepperSecret;
+        String password = hashSecret == null
+                ? argon2Gate.call(() -> encryptor.encrypt(new_password, salt))
+                : argon2Gate.call(() -> encryptor.encrypt(new_password, salt, hashSecret));
         String algorithm = encryptor.algorithmName();
 
-        boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
+        LambdaUpdateWrapper<AccountPO> updateWrapper = new LambdaUpdateWrapper<AccountPO>()
                 .set(AccountPO::getPassword, password)
                 .set(AccountPO::getSalt, salt)
                 .set(AccountPO::getAlgorithm, algorithm)
-                .eq(AccountPO::getEmail, email));
+                .eq(AccountPO::getEmail, email);
+        if (pepperVersion > 0) {
+            updateWrapper.set(AccountPO::getPepperVersion, pepperVersion);
+        } else {
+            // 显式置 NULL：无 pepper 的新哈希若保留旧版本号，下次验证会套用 secret 而永远失败
+            updateWrapper.setSql("pepper_version = NULL");
+        }
+        boolean updated = accountService.update(updateWrapper);
         if (!updated) {
             log.warn("重置密码失败：邮箱未注册，email={}", email);
             throw ApiException.of(ErrorCode.EMAIL_NOT_REGISTERED);

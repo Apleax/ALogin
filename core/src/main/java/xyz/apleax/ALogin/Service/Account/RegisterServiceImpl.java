@@ -54,18 +54,24 @@ public class RegisterServiceImpl {
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
     private final LibreLoginMapper libreLoginMapper;
+    private final PepperService pepper;
+    private final Argon2Gate argon2Gate;
 
     public RegisterServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
-            @Ds("DataBase") LibreLoginMapper libreLoginMapper) {
+            @Ds("DataBase") LibreLoginMapper libreLoginMapper,
+            PepperService pepper,
+            Argon2Gate argon2Gate) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
         this.libreLoginMapper = libreLoginMapper;
+        this.pepper = pepper;
+        this.argon2Gate = argon2Gate;
     }
 
     /**
@@ -91,8 +97,23 @@ public class RegisterServiceImpl {
         String existing = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
         if (existing != null) throw ApiException.of(ErrorCode.EMAIL_TAKEN);
 
-        if (!populateAccount(accountBO)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
+        // 新账号若启用 pepper：用 current secret 计算哈希并记录版本；关闭时保持 pepper_version=NULL
+        int pepperVersion = -1;
+        byte[] pepperSecret = null;
+        if (pepper.enabled()) {
+            int currentVersion = pepper.current();
+            byte[] secret = pepper.secret(currentVersion);
+            if (secret == null) {
+                log.warn("pepper current 版本 {} 的 secret 缺失，本次注册不写 pepper，email={}", currentVersion, email);
+            } else {
+                pepperVersion = currentVersion;
+                pepperSecret = secret;
+            }
+        }
+
+        if (!populateAccount(accountBO, pepperSecret)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
         AccountPO accountPO = BOtoPOConvert.INSTANCE.registerBOToAccountPO(accountBO);
+        if (pepperVersion > 0) accountPO.setPepperVersion(pepperVersion);
 
         try {
             if (!accountService.save(accountPO)) {
@@ -120,9 +141,11 @@ public class RegisterServiceImpl {
      * 组装账号数据：生成唯一 account、从 LibreLogin 迁移历史数据、加密密码。
      * LibreLogin 表在全新部署中不存在，迁移失败不阻断注册。
      *
+     * @param accountBO    账号信息
+     * @param pepperSecret pepper 密钥（null=本次不写 pepper）
      * @return 是否成功
      */
-    private boolean populateAccount(AccountBO accountBO) {
+    private boolean populateAccount(AccountBO accountBO, byte[] pepperSecret) {
         String account = generateUniqueAccount();
         if (account == null) {
             log.warn("生成唯一账号失败，重试 {} 次后放弃", ACCOUNT_GEN_MAX_ATTEMPTS);
@@ -155,9 +178,14 @@ public class RegisterServiceImpl {
                     .getBytes(StandardCharsets.UTF_8)));
         }
 
-        // 加密密码
+        // 加密密码（Argon2 调用统一走并发闸门）
         String salt = RandomStringUtils.generateLowerUpper(32);
-        accountBO.setPassword(encryptor.encrypt(accountBO.getPassword(), salt));
+        String rawPassword = accountBO.getPassword();
+        byte[] hashSecret = pepperSecret;
+        String hashed = hashSecret == null
+                ? argon2Gate.call(() -> encryptor.encrypt(rawPassword, salt))
+                : argon2Gate.call(() -> encryptor.encrypt(rawPassword, salt, hashSecret));
+        accountBO.setPassword(hashed);
         accountBO.setSalt(salt);
         accountBO.setAlgorithm(encryptor.algorithmName());
         return true;

@@ -22,6 +22,7 @@ import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
+import xyz.apleax.ALogin.Util.RandomStringUtils;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -35,6 +36,11 @@ import java.util.Map;
 @Managed
 @DamiTopic("account")
 public class LoginServiceImpl {
+    /**
+     * 升级目标算法：pepper 只与 Argon2 组合
+     */
+    private static final String ALGORITHM_ARGON2 = "ARGON2";
+
     private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
@@ -43,17 +49,25 @@ public class LoginServiceImpl {
 
     private final EncryptorSelector selector;
 
+    private final PepperService pepper;
+
+    private final Argon2Gate argon2Gate;
+
     public LoginServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
-            EncryptorSelector selector) {
+            EncryptorSelector selector,
+            PepperService pepper,
+            Argon2Gate argon2Gate) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
         this.selector = selector;
+        this.pepper = pepper;
+        this.argon2Gate = argon2Gate;
     }
 
     /**
@@ -121,6 +135,17 @@ public class LoginServiceImpl {
             throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
         }
 
+        // pepper 版本校验：版本已被移除（超过 180 天保留期 / 文件回滚 / 多实例不一致）→ 401014，
+        // 不计失败、不锁定、不验密（规格 §3.5）
+        Integer pepperVersion = accountPO.getPepperVersion();
+        if (pepperVersion != null && !pepper.isKnown(pepperVersion)) {
+            log.warn("账号 [{}] 的 pepper 版本 [{}] 已不可用，拒绝登录并要求重置密码", account, pepperVersion);
+            throw ApiException.withData(ErrorCode.PEPPER_VERSION_EXPIRED, Map.of("resetRequired", true));
+        }
+        // 注意：只要账号记录了 pepper 版本就必须用文件里的 secret 验证，与 enabled 开关无关
+        // （规格 §3.5 回滚条款：关闭 pepper 后已有版本仍要能登录，否则回滚会把已升级用户锁死）
+        byte[] pepperSecret = pepperVersion == null ? null : pepper.secret(pepperVersion);
+
         String storedAlgorithm = accountPO.getAlgorithm();
         PasswordEncryptor actualEncryptor;
         if (storedAlgorithm == null || storedAlgorithm.isBlank()) {
@@ -133,11 +158,14 @@ public class LoginServiceImpl {
                 throw ApiException.of(ErrorCode.ALGORITHM_UNAVAILABLE);
             }
         }
-        String hashed = actualEncryptor.encrypt(rawPassword, storedSalt);
+        String hashed = hash(actualEncryptor, rawPassword, storedSalt, pepperSecret);
         if (!storedPassword.equals(hashed)) {
             log.debug("登录失败：密码错误，account={}", account);
             throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
         }
+
+        // 密码正确：pepper/算法懒升级（best-effort，写库失败允许登录、下次重试）
+        upgradePepperIfNeeded(account, rawPassword, pepperVersion, storedAlgorithm);
 
         if (device == LoginDevice.BEDROCK) {
             // 基岩版这次请求由 Geyser 扩展代发（device 只有在 X-ALogin-Key 校验通过时才会是 BEDROCK），
@@ -163,6 +191,73 @@ public class LoginServiceImpl {
         // 本次登录刚生成的 token 随事件下发，避免下游按 account 反查"最后一个 token"取错端
         dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
         return tokenInfo;
+    }
+
+    /**
+     * 在 Argon2 闸门内完成验密：{@code pepperSecret=null} 时走旧两参哈希（旧 SHA/无 pepper 账号）
+     */
+    private String hash(PasswordEncryptor actualEncryptor, String rawPassword, String salt, byte[] pepperSecret) {
+        if (pepperSecret == null) {
+            return argon2Gate.call(() -> actualEncryptor.encrypt(rawPassword, salt));
+        }
+        return argon2Gate.call(() -> actualEncryptor.encrypt(rawPassword, salt, pepperSecret));
+    }
+
+    /**
+     * 密码正确后的 pepper 懒升级（规格 §3.5 / §8.2#2/#4）：旧哈希（无 pepper、版本落后、非 ARGON2）
+     * 用 current secret 重算，单条 UPDATE 写 password/salt/algorithm/pepper_version 并失效 AccountCache。
+     * <p>
+     * 写库失败只 WARN，本次登录照常放行，下次登录重试；升级的第二次哈希重新获取闸门许可（不嵌套）。
+     */
+    private void upgradePepperIfNeeded(String account, String rawPassword, Integer pepperVersion,
+                                       String storedAlgorithm) {
+        if (!pepper.enabled()) return;
+        int currentVersion = pepper.current();
+        if (pepperVersion != null && pepperVersion == currentVersion
+                && ALGORITHM_ARGON2.equalsIgnoreCase(storedAlgorithm)) {
+            return;
+        }
+        PasswordEncryptor argon2 = selector.select(ALGORITHM_ARGON2);
+        if (argon2 == null) {
+            log.warn("pepper 升级跳过：未注册 Argon2 加密器，account={}", account);
+            return;
+        }
+        byte[] currentSecret = pepper.secret(currentVersion);
+        if (currentSecret == null) {
+            log.warn("pepper 升级跳过：current 版本 {} 的 secret 不存在，account={}", currentVersion, account);
+            return;
+        }
+        String newSalt = RandomStringUtils.generateLowerUpper(32);
+        String newHash;
+        try {
+            newHash = argon2Gate.call(() -> argon2.encrypt(rawPassword, newSalt, currentSecret));
+        } catch (ApiException e) {
+            if (e.errorCode() == ErrorCode.LOGIN_BUSY) {
+                log.warn("pepper 升级重哈希排队超时，本次跳过升级仍允许登录，account={}", account);
+                return;
+            }
+            throw e;
+        } catch (RuntimeException e) {
+            log.warn("pepper 升级重哈希失败，本次跳过升级，account={}: {}", account, e.toString());
+            return;
+        }
+        try {
+            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
+                    .set(AccountPO::getPassword, newHash)
+                    .set(AccountPO::getSalt, newSalt)
+                    .set(AccountPO::getAlgorithm, ALGORITHM_ARGON2)
+                    .set(AccountPO::getPepperVersion, currentVersion)
+                    .eq(AccountPO::getAccount, account));
+            if (!updated) {
+                log.warn("pepper 升级写库未命中账号，account={}", account);
+                return;
+            }
+            // 所有设备分支（含 BEDROCK）与游戏指令共用同一 AccountCache：升级后必须失效，避免下一次登录读到旧哈希
+            accountCache.invalidate(account);
+            log.info("账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
+        } catch (RuntimeException e) {
+            log.warn("pepper 升级写库失败，本次仍允许登录（下次登录重试），account={}: {}", account, e.toString());
+        }
     }
 
     private void dispatchLoginEvent(String account, String token, String sessionToken) {
