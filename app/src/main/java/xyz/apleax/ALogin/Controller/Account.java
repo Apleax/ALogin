@@ -118,8 +118,18 @@ public class Account {
         return ApiResults.ok();
     }
 
+    /**
+     * 登录：<b>刻意不加</b> {@code @Transaction}（规格 §3.6/T0 的控制器层遗漏修正）。
+     * <p>
+     * Solon 的 {@code @Transaction} 是 AOP 注解拦截（DataPlugin 把 TransactionInterceptor 注册到所有 bean 方法），
+     * 在调用线程上包住整个方法；DbTran 在首次 DB 访问时取连接并持有到方法返回。挂在这里有两个后果：
+     * 1) 失败登录抛 {@link ApiException} 时，经 Dami LPC 同线程派发到 LoginServiceImpl 内的限流计数写入
+     *    （login_throttle）会随异常一起回滚，401005/401012 的计数丢失，§8.1#3 必挂；
+     * 2) 连接从首次 DB 访问起被持有到控制器返回，包含约 300ms 的 Argon2，正是 §3.6 压测 c=50 时
+     *    20 个连接被打满 → 500001 的成因。
+     * 登录路径只有 lastLoginIp 与 pepper 升级两条独立单条 UPDATE，不需要跨语句原子性。
+     */
     @SaIgnore
-    @Transaction
     @Mapping(path = "/Login", method = MethodType.POST,
             name = "登录", description = "登录接口，用于登录账号")
     public Result<SaTokenInfo> Login(@Validated LoginVO loginVO, Context ctx) {

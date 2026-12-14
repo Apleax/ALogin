@@ -53,6 +53,8 @@ public class LoginServiceImpl {
 
     private final Argon2Gate argon2Gate;
 
+    private final LoginThrottleService throttle;
+
     public LoginServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
@@ -60,7 +62,8 @@ public class LoginServiceImpl {
             @Inject("Algorithm") PasswordEncryptor encryptor,
             EncryptorSelector selector,
             PepperService pepper,
-            Argon2Gate argon2Gate) {
+            Argon2Gate argon2Gate,
+            LoginThrottleService throttle) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
@@ -68,6 +71,7 @@ public class LoginServiceImpl {
         this.selector = selector;
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
+        this.throttle = throttle;
     }
 
     /**
@@ -135,6 +139,16 @@ public class LoginServiceImpl {
             throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
         }
 
+        // ===== 登录限流状态机（规格 §3.1）：验证码 → 准入 → 验密 → 失败计数/成功清零 =====
+        // 会话复用快捷分支在上面已 return，按规格不触发限流与 pepper 校验。
+        String verifyCode = loginBO.getVerify_code();
+        if (verifyCode != null && !verifyCode.isBlank()) {
+            // 非挑战态由限流服务忽略；挑战态下码错/过期抛 404003（不计入锁定）
+            throttle.recordChallengeVerified(account, accountPO.getEmail(), verifyCode);
+        }
+        // 挑战态无码 → 401012；锁定 → 429002；IP 冷却 → 429003
+        throttle.assertPasswordAttempt(account, device, realIp);
+
         // pepper 版本校验：版本已被移除（超过 180 天保留期 / 文件回滚 / 多实例不一致）→ 401014，
         // 不计失败、不锁定、不验密（规格 §3.5）
         Integer pepperVersion = accountPO.getPepperVersion();
@@ -161,8 +175,15 @@ public class LoginServiceImpl {
         String hashed = hash(actualEncryptor, rawPassword, storedSalt, pepperSecret);
         if (!storedPassword.equals(hashed)) {
             log.debug("登录失败：密码错误，account={}", account);
+            // 由限流服务决定错误码并落计数：普通失败 401005；第 3 次 401012（并发码）；锁定 429002。
+            // 契约上该方法总是抛异常，让它冒泡。
+            throttle.recordPasswordFailure(account, device, realIp, accountType);
+            // 防御：若实现被改成不抛，仍按 401005 失败，绝不落到成功路径
             throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
         }
+
+        // 密码正确：先删除限流行（清零窗口计数/挑战态/锁定，规格 §3.1），再做 best-effort 的 pepper 升级
+        throttle.recordSuccess(account);
 
         // 密码正确：pepper/算法懒升级（best-effort，写库失败允许登录、下次重试）
         upgradePepperIfNeeded(account, rawPassword, pepperVersion, storedAlgorithm);

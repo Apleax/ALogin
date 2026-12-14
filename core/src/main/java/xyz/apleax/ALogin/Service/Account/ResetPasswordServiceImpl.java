@@ -39,6 +39,7 @@ public class ResetPasswordServiceImpl {
     private final PasswordEncryptor encryptor;
     private final PepperService pepper;
     private final Argon2Gate argon2Gate;
+    private final LoginThrottleService throttle;
 
     public ResetPasswordServiceImpl(
             @Ds("DataBase") IAccountService accountService,
@@ -46,13 +47,15 @@ public class ResetPasswordServiceImpl {
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
             PepperService pepper,
-            Argon2Gate argon2Gate) {
+            Argon2Gate argon2Gate,
+            LoginThrottleService throttle) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
+        this.throttle = throttle;
     }
 
     /**
@@ -116,6 +119,9 @@ public class ResetPasswordServiceImpl {
         }
 
         accountCache.invalidate(account);
+
+        // T10：重置成功即解锁并清零（锁定中重置密码后必须能立即登录，规格 §8.1#11）
+        throttle.clear(account);
 
         try {
             StpUtil.logout(account);

@@ -31,6 +31,7 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.PepperService;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
@@ -73,6 +74,7 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final EncryptorSelector selector;
     private final PepperService pepper;
     private final Argon2Gate argon2Gate;
+    private final LoginThrottleService throttle;
 
     public LoginCommand(@Ds("DataBase") IAccountService accountService,
                         @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
@@ -81,6 +83,7 @@ public class LoginCommand extends Command implements LifecycleBean {
                         EncryptorSelector selector,
                         PepperService pepper,
                         Argon2Gate argon2Gate,
+                        LoginThrottleService throttle,
                         PremiumAssertionService assertionService,
                         PermissionService permissionService) {
         super("login", "l");
@@ -92,6 +95,7 @@ public class LoginCommand extends Command implements LifecycleBean {
         this.selector = selector;
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
+        this.throttle = throttle;
 
         setDefaultExecutor((sender, _) -> sender.sendMessage("用法: /l <邮箱> <密码>"));
 
@@ -168,42 +172,52 @@ public class LoginCommand extends Command implements LifecycleBean {
             player.sendMessage(AccountType.EMAIL.getValue() + "不存在");
             return;
         }
-        Integer pepperVersion = accountPO.getPepperVersion();
-        if (pepperVersion != null && !pepper.isKnown(pepperVersion)) {
-            player.sendMessage("你已长时间未登录，请先到网页重置密码");
-            return;
-        }
-        // 只要账号记录了 pepper 版本就必须用文件里的 secret 验证（与 enabled 开关无关，回滚安全见规格 §3.5）
-        byte[] pepperSecret = pepperVersion == null ? null : pepper.secret(pepperVersion);
+        // realIp 前移：验密前就要用于 IP 冷却（规格 §3.3）；只取纯 IP，InetSocketAddress#toString 会带 "/" 和端口
+        String realIp = ((InetSocketAddress) player.getPlayerConnection().getRemoteAddress()).getHostString();
 
-        PasswordEncryptor validator = encryptor;
-        String storedAlgorithm = accountPO.getAlgorithm();
-        if (storedAlgorithm != null && !storedAlgorithm.isBlank()) {
-            validator = selector.select(storedAlgorithm);
-            if (validator == null) {
-                log.error("账号 [{}] 使用的加密算法 [{}] 已不可用", account, storedAlgorithm);
-                player.sendMessage("该账号使用的加密算法已失效，请联系管理员");
-                return;
-            }
-        }
-        String passwordHex;
+        Integer pepperVersion;
+        String storedAlgorithm;
         try {
+            // 游戏端准入（规格 §3.2）：挑战态不验密（401012）、锁定（429002）、IP 冷却（429003）
+            throttle.assertPasswordAttempt(account, LoginDevice.GAME, realIp);
+
+            pepperVersion = accountPO.getPepperVersion();
+            if (pepperVersion != null && !pepper.isKnown(pepperVersion)) {
+                throw ApiException.withData(ErrorCode.PEPPER_VERSION_EXPIRED, Map.of("resetRequired", true));
+            }
+            // 只要账号记录了 pepper 版本就必须用文件里的 secret 验证（与 enabled 开关无关，回滚安全见规格 §3.5）
+            byte[] pepperSecret = pepperVersion == null ? null : pepper.secret(pepperVersion);
+
+            PasswordEncryptor validator = encryptor;
+            storedAlgorithm = accountPO.getAlgorithm();
+            if (storedAlgorithm != null && !storedAlgorithm.isBlank()) {
+                validator = selector.select(storedAlgorithm);
+                if (validator == null) {
+                    log.error("账号 [{}] 使用的加密算法 [{}] 已不可用", account, storedAlgorithm);
+                    player.sendMessage("该账号使用的加密算法已失效，请联系管理员");
+                    return;
+                }
+            }
             PasswordEncryptor chosen = validator;
             byte[] secret = pepperSecret;
-            passwordHex = secret == null
+            String passwordHex = secret == null
                     ? argon2Gate.call(() -> chosen.encrypt(passwordStr, accountPO.getSalt()))
                     : argon2Gate.call(() -> chosen.encrypt(passwordStr, accountPO.getSalt(), secret));
-        } catch (ApiException e) {
-            if (e.errorCode() == ErrorCode.LOGIN_BUSY) {
-                player.sendMessage("登录请求过多，请稍后再试");
+            if (!accountPO.getPassword().equals(passwordHex)) {
+                // 由限流服务按 §3.2 判定：普通失败 401005；第 3 次失败直接锁定 429002。契约上总是抛异常。
+                throttle.recordPasswordFailure(account, LoginDevice.GAME, realIp);
+                player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误"); // 防御：正常不可达
                 return;
             }
-            throw e;
-        }
-        if (!accountPO.getPassword().equals(passwordHex)) {
-            player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误");
+            // 密码正确：删除限流行（清零窗口计数；游戏端第 3 次失败会直接锁定，成功必须解锁）
+            throttle.recordSuccess(account);
+        } catch (ApiException e) {
+            // 401012/429002/429003/401014/429004/401005 按错误码给规格 §3.2 的中文提示；
+            // 未识别的错误码（含中断/数据库故障）交给外层 catch 兜底，不能被吞成通用提示
+            if (!sendApiFailure(player, e)) throw e;
             return;
         }
+
         // 密码正确：pepper 懒升级（与网页登录同一规则，写库失败只 WARN）
         upgradePepperIfNeeded(account, passwordStr, pepperVersion, storedAlgorithm);
 
@@ -211,9 +225,7 @@ public class LoginCommand extends Command implements LifecycleBean {
         try {
             StpUtil.login(account, LoginDevice.GAME.getKey());
             StpUtil.getTokenSession().set("loginMethod", AccountType.EMAIL.getKey());
-            // 只取纯 IP, InetSocketAddress#toString 会带 "/" 和端口
-            String realIp = ((InetSocketAddress) player.getPlayerConnection().getRemoteAddress())
-                    .getHostString();
+            // realIp 已在验密前计算（限流 IP 冷却用），此处直接复用
             boolean updated = accountService.update((new LambdaUpdateWrapper<AccountPO>()
                     .set(AccountPO::getLastLoginIp, realIp)
                     .eq(AccountPO::getAccount, account)));
@@ -242,7 +254,8 @@ public class LoginCommand extends Command implements LifecycleBean {
      * 游戏端 pepper 懒升级（T4）：与网页登录同一规则——旧哈希用 current secret 重算，单条 UPDATE 写
      * password/salt/algorithm/pepper_version 并失效 AccountCache；写库失败只 WARN，本次登录照常。
      * <p>
-     * 注意：本方法不做限流状态机（属整合阶段），升级的第二次哈希重新获取 Argon2 闸门许可。
+     * 限流状态机在 {@link #doLogin(Player, String, String)} 里先于本方法执行；升级的第二次哈希重新获取
+     * Argon2 闸门许可（不嵌套）。
      */
     private void upgradePepperIfNeeded(String account, String passwordStr, Integer pepperVersion,
                                        String storedAlgorithm) {
@@ -292,6 +305,53 @@ public class LoginCommand extends Command implements LifecycleBean {
         } catch (RuntimeException e) {
             log.warn("游戏端 pepper 升级写库失败，本次仍允许登录（下次登录重试），account={}: {}", account, e.toString());
         }
+    }
+
+    /**
+     * 把限流/pepper 的错误码映射成规格 §3.2 的游戏内中文提示。
+     * <p>
+     * 401012 → 该账号需要在网页完成验证后再登录；429002 → 账号已锁定，请 X 分钟后重试，或到网页重置密码；
+     * 429003/429004 → 登录请求过多，请稍后再试；401014 → 你已长时间未登录，请先到网页重置密码；
+     * 401005 → 邮箱或密码错误。
+     *
+     * @return {@code true} 表示已识别并提示；{@code false} 表示未识别的错误码，交由外层兜底
+     */
+    private boolean sendApiFailure(Player player, ApiException e) {
+        switch (e.errorCode()) {
+            case LOGIN_CHALLENGE_REQUIRED -> {
+                player.sendMessage("该账号需要在网页完成验证后再登录");
+                return true;
+            }
+            case LOGIN_LOCKED -> {
+                player.sendMessage("账号已锁定，请 " + ceilRetryMinutes(e.data()) + " 分钟后重试，或到网页重置密码");
+                return true;
+            }
+            case LOGIN_IP_THROTTLED, LOGIN_BUSY -> {
+                player.sendMessage("登录请求过多，请稍后再试");
+                return true;
+            }
+            case PEPPER_VERSION_EXPIRED -> {
+                player.sendMessage("你已长时间未登录，请先到网页重置密码");
+                return true;
+            }
+            case CREDENTIAL_MISMATCH -> {
+                player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误");
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * 429002 的 {@code data.retryAfterSeconds} → 分钟数（向上取整，至少 1 分钟）
+     */
+    private static long ceilRetryMinutes(Object data) {
+        if (data instanceof Map<?, ?> map && map.get("retryAfterSeconds") instanceof Number n) {
+            return Math.max(1L, Math.ceilDiv(Math.max(1L, n.longValue()), 60L));
+        }
+        return 1L;
     }
 
     private boolean isEmail(String input) {
