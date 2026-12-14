@@ -115,11 +115,15 @@ public class PepperService implements LifecycleBean {
     }
 
     /**
-     * 启动期加载：坏文件 fail-fast；文件丢失且库中已有 pepper 账号则拒绝启动（规格 §8.2#7/#8/#11）
+     * 启动期加载：坏文件 fail-fast；文件丢失且库中已有 pepper 账号则拒绝启动（规格 §8.2#7/#8/#11）。
+     * <p>
+     * 加载成功后立刻做一次轮换/保留检查（规格 §3.5「启动时 + 每次读取」）：内部沿用 60s 节流，
+     * 写/读失败只记 ERROR 并继续使用旧 current，绝不把轮换失败升级成启动失败。
      */
     @Override
     public void start() {
         ensureLoaded();
+        maybeRotateAndPrune();
         PepperFile snapshot = data;
         log.info("PepperService Loading Complete：enabled={}，file={}，current={}，versions={}",
                 enabled, file, snapshot.current(), snapshot.versions().keySet());

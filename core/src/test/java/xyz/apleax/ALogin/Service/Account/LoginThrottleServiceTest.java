@@ -176,6 +176,17 @@ class LoginThrottleServiceTest {
         }
     }
 
+    /**
+     * 测试内直接改库：构造单线程流程达不到的状态（例如"上一轮遗留 challenge_sent_at"）
+     */
+    private void exec(String sql) {
+        try (SqlSession session = db.factory.openSession(true)) {
+            session.getConnection().createStatement().execute(sql);
+        } catch (SQLException e) {
+            throw new IllegalStateException("测试 SQL 执行失败：" + sql, e);
+        }
+    }
+
     private ApiException fail(String account) {
         return assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
                 () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
@@ -497,9 +508,100 @@ class LoginThrottleServiceTest {
     @Test
     void resendOnNonChallengeAccountReturns401012() {
         fail("r2");
-        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+        ApiException rejected = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
                 () -> throttle.issueChallenge("r2", "r2@example.com", IP));
+        assertEquals(Boolean.FALSE, dataOf(rejected).get("codeSent"));
+        assertEquals(0L, longOf(dataOf(rejected).get("retryAfterSeconds")), "非挑战态没有冷却，剩余 0 秒");
         assertEquals(0, mailCount.get());
+    }
+
+    // ────────────────────── §5.3 重发入口：锁定优先于挑战态 ──────────────────────
+
+    @Test
+    void issueChallengeOnLockedAccountReturns429002AndDoesNotSend() {
+        // 构造锁定行：验证码通过后连续 2 次密码错误 → 锁 10 分钟，锁定 SQL 同时把 challenge_required 清成 FALSE
+        enterGrace("lock1");
+        fail("lock1");
+        assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("lock1", LoginDevice.WEB, IP, AccountType.EMAIL));
+        LoginThrottlePO locked = row("lock1");
+        assertTrue(locked.getLockedUntil() > now.get());
+        assertFalse(locked.getChallengeRequired(), "锁定后 challenge_required=FALSE，重发入口不能因此落到 401012");
+        int mailsBefore = mailCount.get();
+        assertEquals(1, locked.getSendCount());
+
+        ApiException error = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.issueChallenge("lock1", "lock1@example.com", IP));
+        Map<String, Object> data = dataOf(error);
+        assertEquals(600L, longOf(data.get("retryAfterSeconds")), "429002 的 retryAfterSeconds 仍是 600 秒");
+        assertEquals("l***@example.com", data.get("email"));
+        assertEquals(mailsBefore, mailCount.get(), "锁定态不得发信");
+        assertEquals(1, row("lock1").getSendCount(), "锁定态不得消耗发信配额");
+    }
+
+    @Test
+    void assertPasswordAttemptOnLockedAccountReturns429002WithoutCounting() {
+        enterGrace("lock2");
+        fail("lock2");
+        assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("lock2", LoginDevice.WEB, IP, AccountType.EMAIL));
+        LoginThrottlePO before = row("lock2");
+        assertEquals(3, before.getFailCount());
+        int mailsBefore = mailCount.get();
+
+        ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.assertPasswordAttempt("lock2", LoginDevice.WEB, IP));
+        assertEquals(600L, longOf(dataOf(locked).get("retryAfterSeconds")));
+        LoginThrottlePO after = row("lock2");
+        assertEquals(before.getFailCount(), after.getFailCount(), "锁定态 assert 不得计数");
+        assertEquals(before.getWithCodeFailCount(), after.getWithCodeFailCount());
+        assertEquals(mailsBefore, mailCount.get(), "锁定态 assert 不得发信");
+    }
+
+    // ────────────────────── F1：401012 的 retryAfterSeconds 必须是秒 ──────────────────────
+
+    @Test
+    void challengeCooldownRetryAfterSecondsIsSecondsNotMillis() {
+        enterChallenge("sec1");
+        assertEquals(1, mailCount.get());
+        // 冷却已过 1s → 剩余 59s。修复前这里会把 59000 毫秒放进 data（前端会显示约 16 小时）
+        now.addAndGet(seconds(1));
+
+        ApiException fromAssert = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("sec1", LoginDevice.WEB, IP));
+        long assertRetry = longOf(dataOf(fromAssert).get("retryAfterSeconds"));
+        assertEquals(59L, assertRetry, "ceil((60000-1000)/1000)=59 秒");
+        assertTrue(assertRetry > 0 && assertRetry < 600, "401012 必须给秒；毫秒回归会 ≥1000");
+
+        ApiException fromFailure = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("sec1", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertEquals(59L, longOf(dataOf(fromFailure).get("retryAfterSeconds")), "防御分支同样必须给秒");
+
+        ApiException cooldown = assertApiError(ErrorCode.VERIFY_CODE_FREQUENT,
+                () -> throttle.issueChallenge("sec1", "sec1@example.com", IP));
+        assertEquals(59L, longOf(cooldown.data()), "429001 保持裸剩余秒（既有约定）");
+        assertEquals(1, mailCount.get(), "全程不得额外发信");
+    }
+
+    @Test
+    void autoSendCooldownBranchAlsoReportsSeconds() {
+        fail("auto1");
+        fail("auto1");
+        // 单线程流程达不到的状态：窗口第 2 次失败的行上带一条 1 秒前的 challenge_sent_at（并发竞态遗留形态），
+        // 第 3 次失败的自动发信会被 60s 冷却挡住 → 401012 codeSent=false
+        exec("UPDATE login_throttle SET challenge_sent_at = " + (now.get() - seconds(1))
+                + " WHERE account = 'auto1'");
+
+        ApiException error = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("auto1", LoginDevice.WEB, IP, AccountType.EMAIL));
+        Map<String, Object> data = dataOf(error);
+        assertEquals(Boolean.FALSE, data.get("codeSent"));
+        assertEquals(59L, longOf(data.get("retryAfterSeconds")), "自动发信遇冷却的 401012 也必须是秒");
+        assertTrue(longOf(data.get("retryAfterSeconds")) < 600);
+        assertEquals(0, mailCount.get(), "冷却中不得发信");
+        LoginThrottlePO row = row("auto1");
+        assertEquals(3, row.getFailCount());
+        assertTrue(row.getChallengeRequired());
     }
 
     @Test

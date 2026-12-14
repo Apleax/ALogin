@@ -190,10 +190,23 @@ public class LoginThrottleService {
         }
     }
 
-    private long resendCooldownRemaining(LoginThrottlePO row, long now) {
+    /**
+     * 重发冷却剩余毫秒（内部比较/占位用；进 {@code data.retryAfterSeconds} 前必须经 {@link #ceilSeconds(long)}）
+     */
+    private long resendCooldownRemainingMillis(LoginThrottlePO row, long now) {
         Long sentAt = row.getChallengeSentAt();
         if (sentAt == null) return 0L;
         return Math.max(0L, settings.resendCooldownMillis() - (now - sentAt));
+    }
+
+    /**
+     * 401012 的 {@code data.retryAfterSeconds}：剩余冷却秒（向上取整，已冷却返回 0）。
+     * <p>
+     * 所有进 data 的时间一律是<b>秒</b>（规格 §5.2），内部毫秒必须在这里换算，避免把 59_000 直接塞给前端。
+     */
+    private long resendCooldownSeconds(LoginThrottlePO row, long now) {
+        long remainingMillis = resendCooldownRemainingMillis(row, now);
+        return remainingMillis <= 0 ? 0L : ceilSeconds(remainingMillis);
     }
 
     private long dailyAccountRemaining(LoginThrottlePO row, long now) {
@@ -209,6 +222,11 @@ public class LoginThrottleService {
         return Math.max(SECOND_MILLIS, quota.windowStart() + DAY_MILLIS - now);
     }
 
+    /**
+     * 构造带 email 与剩余时间的 error data。
+     *
+     * @param retryAfterSeconds <b>秒</b>（向上取整、非负），绝不允许毫秒
+     */
     private static Map<String, Object> emailRetryData(String email, long retryAfterSeconds) {
         Map<String, Object> data = new HashMap<>(4);
         String masked = maskEmail(email);
@@ -326,7 +344,7 @@ public class LoginThrottleService {
             if (row == null || !isChallengeRequired(row)) {
                 return new SendResult(SendOutcome.NOT_CHALLENGE, 0L);
             }
-            long cooldown = resendCooldownRemaining(row, now);
+            long cooldown = resendCooldownRemainingMillis(row, now);
             if (cooldown > 0) return new SendResult(SendOutcome.COOLDOWN, cooldown);
             return new SendResult(SendOutcome.DAILY_LIMIT, dailyAccountRemaining(row, now));
         }
@@ -370,7 +388,7 @@ public class LoginThrottleService {
         if (!isChallengeRequired(row)) return;
         // 挑战态：游戏端一律不验密（规格 §3.2），网页端仅在码通过后的 10 分钟宽限期内允许验密
         if (device != LoginDevice.WEB || !inGrace(row, now)) {
-            throw challengeRequiredError(emailOf(account), resendCooldownRemaining(row, now));
+            throw challengeRequiredError(emailOf(account), resendCooldownSeconds(row, now));
         }
     }
 
@@ -393,7 +411,7 @@ public class LoginThrottleService {
         LoginThrottlePO row = findFresh(account, now);
         if (row != null && isChallengeRequired(row) && !inGrace(row, now)) {
             // 防御：正常流程中 assertPasswordAttempt 已拦截；这里不计数，保持"不验密、不计数"
-            throw challengeRequiredError(emailOf(account), resendCooldownRemaining(row, now));
+            throw challengeRequiredError(emailOf(account), resendCooldownSeconds(row, now));
         }
         recordIpFailure(ip, now);
         if (row != null && inGrace(row, now)) {
@@ -433,7 +451,7 @@ public class LoginThrottleService {
                 codeSent = send.outcome() == SendOutcome.SENT;
                 retryAfterSeconds = switch (send.outcome()) {
                     case SENT -> ceilSeconds(settings.resendCooldownMillis());
-                    case COOLDOWN, SEND_FAILED, DAILY_LIMIT -> ceilSeconds(send.retryAfterSeconds());
+                    case COOLDOWN, SEND_FAILED, DAILY_LIMIT -> ceilSeconds(send.remainingMillis());
                     case NOT_CHALLENGE -> 0L;
                 };
                 if (!codeSent) {
@@ -484,7 +502,7 @@ public class LoginThrottleService {
         }
         if (updated == 0) {
             // 宽限期刚好过期（或状态被并发改写）：不再允许直接验密，回到挑战态
-            return challengeRequiredError(emailOf(account), resendCooldownRemaining(after, now));
+            return challengeRequiredError(emailOf(account), resendCooldownSeconds(after, now));
         }
         return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
     }
@@ -568,21 +586,23 @@ public class LoginThrottleService {
         long now = clock.getAsLong();
         if (!settings.enabled()) throw challengeRequiredError(email, 0L);
         LoginThrottlePO row = findFresh(account, now);
+        // 锁定优先于挑战态（规格 §5.3：锁定 → 429002）：锁定 SQL 会清 challenge_required，
+        // 若先判挑战态，锁定账号会永远落到 401012，429002 不可达
+        if (row != null && isLocked(row, now)) {
+            throw lockedError(row.getLockedUntil() - now, email != null ? email : emailOf(account));
+        }
         if (row == null || !isChallengeRequired(row)) {
             throw challengeRequiredError(email, 0L);
-        }
-        if (isLocked(row, now)) {
-            throw lockedError(row.getLockedUntil() - now, email != null ? email : emailOf(account));
         }
         String effectiveEmail = email == null || email.isBlank() ? emailOf(account) : email;
         SendResult send = tryClaimSend(account, effectiveEmail, ip, now);
         return switch (send.outcome()) {
             case SENT -> true;
             case COOLDOWN -> throw ApiException.withData(ErrorCode.VERIFY_CODE_FREQUENT,
-                    ceilSeconds(send.retryAfterSeconds()));
+                    ceilSeconds(send.remainingMillis()));
             case DAILY_LIMIT -> throw ApiException.withData(ErrorCode.LOGIN_IP_THROTTLED,
-                    Map.of("retryAfterSeconds", ceilSeconds(send.retryAfterSeconds())),
-                    ceilMinutes(send.retryAfterSeconds()));
+                    Map.of("retryAfterSeconds", ceilSeconds(send.remainingMillis())),
+                    ceilMinutes(send.remainingMillis()));
             case NOT_CHALLENGE -> throw challengeRequiredError(email, 0L);
             case SEND_FAILED -> throw ApiException.of(ErrorCode.MAIL_SEND_FAILED);
         };
@@ -622,7 +642,7 @@ public class LoginThrottleService {
         SEND_FAILED
     }
 
-    private record SendResult(SendOutcome outcome, long retryAfterSeconds) {
+    private record SendResult(SendOutcome outcome, long remainingMillis) {
     }
 
     /**

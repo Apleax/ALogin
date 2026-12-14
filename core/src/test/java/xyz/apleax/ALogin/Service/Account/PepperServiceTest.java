@@ -1,13 +1,20 @@
 package xyz.apleax.ALogin.Service.Account;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import xyz.apleax.ALogin.POJO.PepperFile;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -15,6 +22,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -236,7 +244,77 @@ class PepperServiceTest {
         assertTrue(service.isKnown(2));
     }
 
+    // ===== 启动时轮换/清理（规格 §3.5「自动轮换：启动时 + 每次读取」） =====
+
+    @Test
+    void startRotatesExpiredCurrentWithoutAnyReadCall() throws IOException {
+        long old = now() - Duration.ofDays(31).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, old), 2, version(SECRET_B, old)));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+
+        service.start();
+
+        // 直接读文件断言语义：不调用 service.current()/isKnown()，避免"懒轮换"掩盖启动未轮换
+        PepperFile persisted = readPersisted();
+        assertEquals(3, persisted.current(), "start() 必须完成 30 天轮换，不能等首次读取");
+        assertTrue(persisted.versions().containsKey(1), "旧版本仍在 180 天保留期内");
+        assertTrue(persisted.versions().containsKey(2));
+        assertEquals(SECRET_A, persisted.versions().get(1).secret(), "旧版本 secret 不得改变");
+        assertNotEquals(SECRET_B, persisted.versions().get(3).secret());
+        assertEquals(64, persisted.versions().get(3).secret().length());
+    }
+
+    @Test
+    void startRemovesRetentionExpiredVersionWithoutAnyReadCall() throws IOException {
+        long expired = now() - Duration.ofDays(181).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, expired), 2, version(SECRET_B, now())));
+        CountingCounter counter = new CountingCounter(0);
+        counter.withVersionCount(1, 5);
+
+        new PepperService(true, file, counter).start();
+
+        assertEquals(1, counter.versionCalls.getOrDefault(1, 0), "启动时保留清理必须查一次受影响账号数");
+        PepperFile persisted = readPersisted();
+        assertFalse(persisted.versions().containsKey(1), "超过 180 天的非 current 版本必须在启动时移除");
+        assertEquals(2, persisted.current());
+    }
+
+    @Test
+    void startKeepsOldCurrentWhenRotationWriteFails() throws IOException {
+        Assumptions.assumeTrue(filesystemHasDosReadonly(),
+                "非 Windows 文件系统无法用 DOS 只读属性稳定制造写失败，本用例跳过（已在报告中注明）");
+        long old = now() - Duration.ofDays(31).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, old), 2, version(SECRET_B, old)));
+        String before = Files.readString(file, StandardCharsets.UTF_8);
+        Files.setAttribute(file, "dos:readonly", true);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        Logger pepperLogger = (Logger) LoggerFactory.getLogger(PepperService.class);
+        appender.start();
+        pepperLogger.addAppender(appender);
+        try {
+            PepperService service = new PepperService(true, file, new CountingCounter(0));
+            assertDoesNotThrow(service::start, "轮换写失败不得让启动失败");
+            // 只有 start() 内真的尝试过轮换并失败，才会在这里就出现 ERROR（懒轮换此时还没被触发）
+            assertTrue(appender.list.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                            && event.getFormattedMessage().contains("轮换/清理失败")),
+                    "启动时轮换写失败必须记 ERROR");
+            assertEquals(2, service.current(), "写失败必须继续用旧 current（60s 节流内不会重试）");
+            assertEquals(before, Files.readString(file, StandardCharsets.UTF_8), "写失败不得改写原文件");
+        } finally {
+            pepperLogger.detachAppender(appender);
+            Files.setAttribute(file, "dos:readonly", false);
+        }
+    }
+
     // ===== 工具 =====
+
+    private static boolean filesystemHasDosReadonly() {
+        return FileSystems.getDefault().supportedFileAttributeViews().contains("dos");
+    }
+
+    private PepperFile readPersisted() throws IOException {
+        return MAPPER.readValue(Files.readString(file, StandardCharsets.UTF_8), PepperFile.class);
+    }
 
     private long now() {
         return System.currentTimeMillis();
