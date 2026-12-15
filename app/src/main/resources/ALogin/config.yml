@@ -90,6 +90,13 @@ Security:
   encryption:
     # 加密算法: SHA256, SHA512, Argon2（新注册账号使用；存量账号按各自记录中的算法验证）
     algorithm: Argon2
+  # 客户端 IP 解析：IP 维度的登录限流（429003）与验证码 30 封/IP/日配额都按这里的结果计数
+  client-ip:
+    # 受信代理 IP 白名单（逗号分隔的 IP 字面量），默认空 = 不信任任何转发头，只取 TCP 连接对端地址。
+    # 前置了 Nginx/SafeLine 等反向代理或 WAF 时，必须把反代地址配进来（如 "10.0.0.5,127.0.0.1"），
+    # 否则所有请求都会被当成同一个 IP，更容易触发 IP 冷却与发信日上限。
+    # 配置后只从 X-Forwarded-For 右往左取第一个不在本列表里的合法 IP（受信代理可继续加自己的地址）。
+    trusted-proxies: ""
   # Pepper/key-version：密码哈希附加的密钥（Argon2 withSecret），防“只拖库”的离线爆破
   pepper:
     # 总开关；默认关闭。关闭时不生成/不轮换、新哈希不写 pepper，

@@ -73,6 +73,7 @@ class LoginThrottleServiceTest {
     private final AtomicLong now = new AtomicLong(START);
     private final AtomicInteger mailCount = new AtomicInteger();
     private final List<String> sentCodes = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> sentEmails = Collections.synchronizedList(new ArrayList<>());
     private TestProperties props;
     private TestDb db;
     private LoadingCache<String, AccountPO> accountCache;
@@ -112,6 +113,7 @@ class LoginThrottleServiceTest {
         now.set(START);
         mailCount.set(0);
         sentCodes.clear();
+        sentEmails.clear();
         props = new TestProperties();
         db = new TestDb("throttle_" + DB_SEQ.incrementAndGet());
         accountCache = Caffeine.newBuilder().maximumSize(64).build(account -> {
@@ -136,31 +138,46 @@ class LoginThrottleServiceTest {
      * 每个线程/用例一个 IService 实例（各自 SqlSession），共享缓存、时钟与邮件计数器
      */
     private LoginThrottleService newService() {
+        return buildService(db.mapper());
+    }
+
+    private LoginThrottleService newService(TestDb database) {
+        return buildService(database.mapper());
+    }
+
+    private LoginThrottleService buildService(LoginThrottleMapper mapper) {
         ILoginThrottleServiceImpl service = new ILoginThrottleServiceImpl();
-        service.setBaseMapper(db.mapper());
+        service.setBaseMapper(mapper);
         LoginThrottleService result = new LoginThrottleService(service, props, accountCache,
                 ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
         result.setClock(now::get);
         result.setVerifyCodeSender((email, code) -> {
             mailCount.incrementAndGet();
             sentCodes.add(code);
+            sentEmails.add(email);
             return true;
         });
         return result;
     }
 
-    private LoginThrottleService newService(TestDb database) {
-        ILoginThrottleServiceImpl service = new ILoginThrottleServiceImpl();
-        service.setBaseMapper(database.mapper());
-        LoginThrottleService result = new LoginThrottleService(service, props, accountCache,
-                ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
-        result.setClock(now::get);
-        result.setVerifyCodeSender((email, code) -> {
-            mailCount.incrementAndGet();
-            sentCodes.add(code);
-            return true;
-        });
-        return result;
+    /**
+     * 构造一个"markChallengeVerified 恒返回 0 行"的服务（模拟并发解锁/锁定导致的 DB 宽限写入失败），
+     * 其余 SQL 委托真实 mapper。
+     */
+    private LoginThrottleService newServiceFailingMarkVerified() {
+        LoginThrottleMapper real = db.mapper();
+        LoginThrottleMapper proxy = (LoginThrottleMapper) java.lang.reflect.Proxy.newProxyInstance(
+                LoginThrottleMapper.class.getClassLoader(),
+                new Class<?>[]{LoginThrottleMapper.class},
+                (object, method, args) -> {
+                    if ("markChallengeVerified".equals(method.getName())) return 0;
+                    try {
+                        return method.invoke(real, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        return buildService(proxy);
     }
 
     private LoginThrottlePO row(String account) {
@@ -192,6 +209,19 @@ class LoginThrottleServiceTest {
                 () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
     }
 
+    /**
+     * 只认识一个账号的账号缓存（用于验证"挑战态以存储邮箱为准"，其他账号查不到时返回 null）
+     */
+    private static LoadingCache<String, AccountPO> singleAccountCache(String account, String email) {
+        return Caffeine.newBuilder().maximumSize(16).build(key -> {
+            if (!account.equals(key)) return null;
+            AccountPO po = new AccountPO();
+            po.setAccount(key);
+            po.setEmail(email);
+            return po;
+        });
+    }
+
     private ApiException failGame(String account) {
         return assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
                 () -> throttle.recordPasswordFailure(account, LoginDevice.GAME, IP));
@@ -208,7 +238,11 @@ class LoginThrottleServiceTest {
     }
 
     private String codeOf(String account) {
-        return verifyCodeCache.get(new VerifyCodeKey(account + "@example.com", VerifyCodeType.LOGIN)).getVerifyCode();
+        return codeOfEmail(account + "@example.com");
+    }
+
+    private String codeOfEmail(String email) {
+        return verifyCodeCache.get(new VerifyCodeKey(email, VerifyCodeType.LOGIN)).getVerifyCode();
     }
 
     private void enterGrace(String account) {
@@ -663,6 +697,141 @@ class LoginThrottleServiceTest {
     void gameDeviceUsesEmailWordingIn401005() {
         ApiException e = failGame("g3");
         assertEquals("邮箱或密码错误", e.description());
+    }
+
+    // ────────────── 红队 A#4：开关关闭时不得删除限流行（缺表环境会 500） ──────────────
+
+    @Test
+    void disabledThrottleDoesNotDeleteThrottleRowsOnSuccessOrClear() {
+        props.enabled = false;
+        throttle = newService();
+        exec("INSERT INTO login_throttle (account, window_start, fail_count, challenge_required, "
+                + "send_count, with_code_fail_count, updated_at) VALUES ('keep1', " + now.get()
+                + ", 1, FALSE, 0, 0, " + now.get() + ")");
+        assertNotNull(row("keep1"));
+
+        throttle.recordSuccess("keep1");
+        throttle.clear("keep1");
+        assertNotNull(row("keep1"), "开关关闭时 recordSuccess/clear 不得碰库（否则缺表环境 500）");
+    }
+
+    // ────────────── 红队 A#5：挑战态统一用账号存储邮箱做码 key/收件人 ──────────────
+
+    @Test
+    void challengeEmailAlwaysUsesStoredAccountEmail() {
+        String stored = "MiXed@test.local";
+        accountCache = singleAccountCache("case1", stored);
+        throttle = newService();
+
+        enterChallenge("case1");
+        assertEquals(1, mailCount.get());
+        assertEquals(stored, sentEmails.get(0), "收件人必须是账号存储邮箱");
+
+        // 码 key 是存储邮箱；请求邮箱的大小写变体不会生成另一份码
+        assertNotNull(verifyCodeCache.getIfPresent(new VerifyCodeKey(stored, VerifyCodeType.LOGIN)));
+        assertNull(verifyCodeCache.getIfPresent(new VerifyCodeKey("mixed@test.local", VerifyCodeType.LOGIN)));
+
+        // 401012 的脱敏邮箱同样来自存储邮箱
+        ApiException rejected = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("case1", LoginDevice.WEB, IP));
+        assertEquals("M***@test.local", dataOf(rejected).get("email"));
+
+        // 用存储邮箱的码校验；传入大小写不同的请求邮箱也应通过
+        throttle.recordChallengeVerified("case1", "mixed@test.local", codeOfEmail(stored));
+        throttle.assertPasswordAttempt("case1", LoginDevice.WEB, IP); // 宽限内不抛
+    }
+
+    @Test
+    void resendUsesStoredEmailEvenWhenRequestEmailDiffers() {
+        String stored = "Stored@Test.local";
+        accountCache = singleAccountCache("case2", stored);
+        throttle = newService();
+
+        enterChallenge("case2");
+        assertEquals(1, mailCount.get());
+        now.addAndGet(seconds(61));
+
+        assertTrue(throttle.issueChallenge("case2", "STORED@test.local", IP));
+        assertEquals(stored, sentEmails.get(1), "重发收件人必须是账号存储邮箱");
+
+        // 新码仍以存储邮箱为 key，可用请求的大小写变体完成校验
+        throttle.recordChallengeVerified("case2", "stored@test.local", codeOfEmail(stored));
+    }
+
+    @Test
+    void challengeEmailFallsBackToRequestEmailWhenStoredMissing() {
+        accountCache = Caffeine.newBuilder().maximumSize(16).build(account -> {
+            AccountPO po = new AccountPO();
+            po.setAccount(account);
+            po.setEmail(null); // 账号没有存储邮箱的异常数据
+            return po;
+        });
+        throttle = newService();
+
+        fail("case3");
+        fail("case3");
+        ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("case3", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertEquals(Boolean.FALSE, dataOf(challenge).get("codeSent"), "存储邮箱缺失时自动发信失败");
+        assertEquals(0, sentEmails.size());
+
+        // 显式重发回退到请求邮箱
+        assertTrue(throttle.issueChallenge("case3", "Fallback@Test.local", IP));
+        assertEquals("Fallback@Test.local", sentEmails.get(0), "存储邮箱缺失时才允许用请求邮箱兜底");
+    }
+
+    // ────────────── 红队 A#6：验证码两阶段消费（锁定不消费 / DB 写失败不消费） ──────────────
+
+    @Test
+    void lockedAccountChallengeVerifyThrows429002AndKeepsCode() {
+        enterChallenge("lk1");
+        String code = codeOf("lk1");
+        // 模拟并发/前序请求已锁定：锁定 SQL 会清 challenge_required
+        exec("UPDATE login_throttle SET locked_until = " + (now.get() + minutes(10))
+                + ", challenge_required = FALSE WHERE account = 'lk1'");
+        int mailsBefore = mailCount.get();
+
+        ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordChallengeVerified("lk1", "lk1@example.com", code));
+        assertEquals(600L, longOf(dataOf(locked).get("retryAfterSeconds")));
+        assertEquals(mailsBefore, mailCount.get(), "锁定态不得发信");
+        assertNotNull(verifyCodeCache.getIfPresent(new VerifyCodeKey("lk1@example.com", VerifyCodeType.LOGIN)),
+                "锁定态不得消费验证码");
+
+        // 解锁后同一码仍可用；第二次再用同一码 → 已消费 404003
+        exec("UPDATE login_throttle SET locked_until = NULL, challenge_required = TRUE WHERE account = 'lk1'");
+        throttle.recordChallengeVerified("lk1", "lk1@example.com", code);
+        assertApiError(ErrorCode.VERIFY_CODE_INVALID,
+                () -> throttle.recordChallengeVerified("lk1", "lk1@example.com", code));
+    }
+
+    @Test
+    void challengeVerifyDoesNotConsumeCodeWhenDbGraceUpdateFails() {
+        enterChallenge("cf1");
+        String code = codeOf("cf1");
+
+        LoginThrottleService failing = newServiceFailingMarkVerified();
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> failing.recordChallengeVerified("cf1", "cf1@example.com", code));
+        assertNotNull(verifyCodeCache.getIfPresent(new VerifyCodeKey("cf1@example.com", VerifyCodeType.LOGIN)),
+                "DB 宽限没有写入成功时不得消费验证码");
+
+        // 正常服务仍能用同一码完成校验（证明码未被消费掉）
+        throttle.recordChallengeVerified("cf1", "cf1@example.com", code);
+    }
+
+    @Test
+    void publicIpCooldownCheckThrowsAndIsNoOpWhenDisabled() {
+        ipThrottleCache.put("9.9.9.9", new IpThrottleState(now.get(), 10, now.get() + minutes(5)));
+        ApiException e = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.assertIpNotCooling("9.9.9.9"));
+        assertEquals(300L, longOf(dataOf(e).get("retryAfterSeconds")));
+        // 空 IP / 关闭开关 → no-op
+        throttle.assertIpNotCooling(null);
+        throttle.assertIpNotCooling("  ");
+        props.enabled = false;
+        throttle = newService();
+        throttle.assertIpNotCooling("9.9.9.9");
     }
 
     // ────────────────────────────── 测试夹具 ──────────────────────────────

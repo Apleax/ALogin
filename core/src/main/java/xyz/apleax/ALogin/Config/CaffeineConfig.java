@@ -39,7 +39,8 @@ import java.time.Duration;
 @Slf4j
 @Configuration
 public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
-                             @Ds("DataBase") IUserConfigService userConfigService) implements LifecycleBean {
+                             @Ds("DataBase") IUserConfigService userConfigService,
+                             LoginThrottleProperties throttleProperties) implements LifecycleBean {
     private static final String CACHE_REMOVED_SIMPLE = "键 {} 被移除，原因：{}";
     /**
      * 头像渲染缓存的总字节上限
@@ -113,11 +114,23 @@ public record CaffeineConfig(@Ds("DataBase") IAccountService accountService,
                 });
     }
 
-    // IP 冷却缓存：key = 客户端 IP，值是不可变的窗口状态。窗口长度（默认 10 分钟）由缓存 TTL 决定，
-    // 失败阈值/冷却时长由 LoginThrottleService 解释（写回状态时刷新 TTL，冷却期不会因窗口过期而丢）
+    // IP 冷却缓存：key = 客户端 IP，值是不可变的窗口状态。TTL 由 LoginThrottle 配置推导（见 ipThrottleTtl）：
+    // 窗口计数与冷却截止都落在这条时间线上，每次失败写回会刷新 TTL，取两者最大值可保证冷却不会因缓存先过期而丢
     @Managed(name = "IpThrottleCache", index = -100)
     public Cache<@NotNull String, IpThrottleState> IpThrottleCache() {
-        return ipThrottleCache(Duration.ofMinutes(10));
+        return ipThrottleCache(ipThrottleTtl());
+    }
+
+    /**
+     * IP 冷却缓存的 TTL：{@code max(ip-window-minutes, ip-cooldown-minutes)}（红队 A#8：
+     * 原实现写死 10 分钟，运维把 cooldown 配大后缓存会提前过期、冷却实际变短）。
+     * <p>
+     * 属性缺失时回退 10 分钟（与旧行为一致）；属性 bean 尚未注入时 getter 自带默认值兜底。
+     */
+    Duration ipThrottleTtl() {
+        if (throttleProperties == null) return Duration.ofMinutes(10);
+        int minutes = Math.max(throttleProperties.ipWindowMinutes(), throttleProperties.ipCooldownMinutes());
+        return Duration.ofMinutes(Math.max(1, minutes));
     }
 
     // IP 发信配额缓存：key = 客户端 IP，24h 窗口，日上限 30 封（规格 §3.4）

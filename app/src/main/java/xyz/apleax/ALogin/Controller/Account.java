@@ -19,6 +19,7 @@ import org.noear.solon.validation.annotation.Valid;
 import org.noear.solon.validation.annotation.Validated;
 import xyz.apleax.ALogin.BO.AccountBO;
 import xyz.apleax.ALogin.BO.LoginBO;
+import xyz.apleax.ALogin.Config.ClientIpProperties;
 import xyz.apleax.ALogin.ConvertMapper.VOtoBOConvert;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
@@ -33,6 +34,7 @@ import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.Remote.AccountService;
 import xyz.apleax.ALogin.Util.ApiResults;
+import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.MailUtil;
 import xyz.apleax.ALogin.VO.*;
 
@@ -99,7 +101,7 @@ public class Account {
             String email = loginVerifyCodeVO.getEmail();
             String account = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
             if (account == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, AccountType.EMAIL.getValue());
-            loginThrottleService.issueChallenge(account, email, context.realIp());
+            loginThrottleService.issueChallenge(account, email, resolveClientIp(context));
             return ApiResults.ok();
         }
         VerifyCodeKey verifyCodeKey = null;
@@ -151,10 +153,28 @@ public class Account {
             loginBO.setAccount_type(AccountType.ACCOUNT);
         }
         if (loginBO != null) {
-            loginBO.setReal_ip(ctx.realIp());
+            loginBO.setReal_ip(resolveClientIp(ctx));
             loginBO.setDevice(resolveDevice(token, ctx));
         }
         return accountService.login(loginBO, token);
+    }
+
+    /**
+     * 解析本次请求的客户端 IP（安全默认：不信任转发头）。
+     * <p>
+     * 不能用 {@code ctx.realIp()}：Solon 的 {@code HostUtil.getRealIp} 无条件优先 {@code X-Real-IP} /
+     * {@code X-Forwarded-For} 第一段，而这两个头客户端可任意伪造 —— 直接采信会让 IP 冷却（429003）
+     * 与验证码 30 封/IP/日配额形同虚设（红队 B#1 实测）。
+     * 只有连接对端在 {@code Security.client-ip.trusted-proxies} 里时才解析转发头。
+     *
+     * @return 合法 IP 字面量；取不到/非法时返回 null（登录路径随后按 {@code IP_UNAVAILABLE} 拒绝）
+     */
+    private static String resolveClientIp(Context ctx) {
+        if (ctx == null) return null;
+        return ClientIp.resolve(ctx.remoteIp(),
+                ctx.header(ClientIp.HEADER_FORWARDED_FOR),
+                ctx.header(ClientIp.HEADER_REAL_IP),
+                ClientIpProperties.trustedProxies());
     }
 
     /**
@@ -188,8 +208,15 @@ public class Account {
         return ApiResults.ok();
     }
 
+    /**
+     * 重置密码：<b>刻意不加</b> {@code @Transaction}。
+     * <p>
+     * Dami LPC 在同线程派发，控制器层事务会把 {@code ResetPasswordServiceImpl.resetPassword} 包进同一事务；
+     * 而 provider 侧去掉事务后是"单条 UPDATE 自动提交"，pepper-core 需要在<b>提交之后</b>再
+     * invalidate AccountCache（否则与并发登录的 pepper 懒升级交错时会用到旧哈希，红队 A#1）。
+     * 本方法只有一条 UPDATE 语义，不需要跨语句原子性。
+     */
     @SaIgnore
-    @Transaction
     @Mapping(path = "/ResetPassword", method = MethodType.POST,
             name = "重置密码", description = "重置密码接口")
     public Result<Boolean> ResetPassword(@Validated ResetPasswordVO resetPasswordVO) {

@@ -41,12 +41,18 @@ public class AppFitter implements Filter {
             if (ErrorUtils.findCause(e, NotRoleException.class) != null) { renderApi(ctx, ApiException.of(ErrorCode.GROUP_DENIED)); return; }
 
             ValidatorException validator = ErrorUtils.findCause(e, ValidatorException.class);
-            if (validator != null) { renderApi(ctx, ApiException.raw(ErrorCode.PARAM_INVALID, validator.getMessage())); return; }
+            if (validator != null) {
+                // 框架绑定失败时 message 会带 xyz.apleax...::Method@vo 内部符号，统一净化；注解中文消息保持原样
+                renderApi(ctx, ApiException.raw(ErrorCode.PARAM_INVALID,
+                        ErrorUtils.sanitizeParamMessage(validator.getMessage())));
+                return;
+            }
 
             if (e instanceof StatusException se) {          // 协议级状态：保留 HTTP 状态，正文统一编码
                 ctx.status(se.getCode());
                 renderApi(ctx, ErrorUtils.isJsonMappingError(se) ? ApiException.of(ErrorCode.PARAM_INVALID)
-                        : ApiException.raw(ErrorCode.PARAM_INVALID, se.getMessage()));
+                        : ApiException.raw(ErrorCode.PARAM_INVALID,
+                        ErrorUtils.sanitizeParamMessage(se.getMessage())));
                 return;
             }
             if (e instanceof ConstructionException ce) {

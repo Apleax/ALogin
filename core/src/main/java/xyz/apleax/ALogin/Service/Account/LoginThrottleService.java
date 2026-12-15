@@ -510,42 +510,92 @@ public class LoginThrottleService {
     /**
      * 校验登录验证码；通过后置 10 分钟宽限并把 with_code_fail_count 清零。
      * <p>
-     * 非挑战态下出现 verify_code 时直接忽略（规格 §3.1"忽略"），不消耗验证码、不报错。
+     * 行为约定（红队 A#6 修复）：
+     * <ul>
+     *     <li>非挑战态下出现 verify_code：直接忽略（规格 §3.1"忽略"），不消耗验证码、不报错；</li>
+     *     <li>锁定态：<b>先抛 429002</b>，不校验也不消费验证码（规格 §3.1 锁定中不验密码）；</li>
+     *     <li>码错/过期/已作废：抛 404003（失败计数语义由 {@link VerifyCodeUtil#validateVerifyCode} 负责）；</li>
+     *     <li>两阶段消费：码校验通过后先写 DB 宽限，写成功才原子消费；DB 更新失败（并发解锁/锁定）时
+     *         不消费码，并按当前状态抛 429002 或 401012，避免留下"码被消费但宽限未写"。</li>
+     * </ul>
      *
-     * @throws ApiException 404003（验证码错误 / 过期 / 已消费）
+     * @throws ApiException 429002（锁定）/ 404003（验证码错误）/ 401012（挑战态已被并发解除）
      */
     public void recordChallengeVerified(String account, String email, String verifyCode) {
         if (!settings.enabled() || account == null) return;
         long now = clock.getAsLong();
         LoginThrottlePO row = findFresh(account, now);
-        if (row == null || !isChallengeRequired(row)) return;
-        if (isLocked(row, now)) return;
-        String effectiveEmail = email == null || email.isBlank() ? emailOf(account) : email;
+        if (row == null) return;
+        String effectiveEmail = storedOrRequestEmail(account, email);
+        // 锁定优先：锁定态不验码、不消费码；锁定 SQL 会清 challenge_required，必须先判锁定
+        if (isLocked(row, now)) {
+            throw lockedError(row.getLockedUntil() - now, effectiveEmail);
+        }
+        if (!isChallengeRequired(row)) return;
         if (effectiveEmail == null) throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
-        if (VerifyCodeUtil.checkVerifyCode(verifyCodeCache,
-                new VerifyCodeKey(effectiveEmail, VerifyCodeType.LOGIN), verifyCode)) {
+        VerifyCodeKey key = new VerifyCodeKey(effectiveEmail, VerifyCodeType.LOGIN);
+        // 第一阶段：只校验不消费（码错/作废抛 404003，码保留状态由 validate 的失败计数决定）
+        if (VerifyCodeUtil.validateVerifyCode(verifyCodeCache, key, verifyCode)) {
             throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
         }
         long verifiedUntil = now + settings.challengeGraceMillis();
         int updated = mapper().markChallengeVerified(account, now, verifiedUntil);
         if (updated == 0) {
-            log.debug("验证码通过但挑战态已在并发中被解除，account={}", account);
+            // 并发状态改写（被锁定/成功登录/重置解锁）：码不消费，按最新状态给错误码
+            LoginThrottlePO latest = find(account);
+            if (latest != null && isLocked(latest, now)) {
+                throw lockedError(latest.getLockedUntil() - now, effectiveEmail);
+            }
+            throw challengeRequiredError(effectiveEmail,
+                    latest == null ? 0L : resendCooldownSeconds(latest, now));
+        }
+        // 第二阶段：宽限已写入，再原子消费；并发双花时对方已消费同一码，宽限已按本次有效凭证写入，无需回滚
+        if (!VerifyCodeUtil.consumeVerifyCode(verifyCodeCache, key, verifyCode)) {
+            log.debug("验证码校验通过但消费时已被并发请求消费，account={}", account);
         }
     }
 
     /**
-     * 登录成功：删除该行（清零窗口计数、挑战态与锁定）
+     * 登录挑战态统一以<b>账号存储邮箱</b>为准（DB 邮箱列大小写不敏感，请求头/请求体大小写不可靠），
+     * 存储邮箱缺失时才回退请求参数。码 key、收件人、脱敏展示都必须走同一来源。
+     */
+    private String storedOrRequestEmail(String account, String requestEmail) {
+        String stored = emailOf(account);
+        if (stored != null && !stored.isBlank()) return stored;
+        return requestEmail == null || requestEmail.isBlank() ? null : requestEmail;
+    }
+
+    /**
+     * 仅做 IP 冷却判定（公开给 pepper-core：登录时应把 IP 冷却检查放在验证码校验之前，
+     * 避免"码对了但 IP 冷却 429003 把码消费掉"）。
+     * <p>
+     * 关闭/空 IP 时 no-op；冷却中抛 429003（data.retryAfterSeconds 为剩余秒）。
+     *
+     * @param ip 已解析的客户端 IP（可为空）
+     * @throws ApiException 429003（IP 冷却中）
+     */
+    public void assertIpNotCooling(String ip) {
+        if (!settings.enabled() || ip == null || ip.isBlank()) return;
+        assertIpNotCooling(ip, clock.getAsLong());
+    }
+
+    /**
+     * 登录成功：删除该行（清零窗口计数、挑战态与锁定）。
+     * <p>
+     * 开关关闭时直接返回、不碰库：缺表环境（未手工建表/SQL Server）下成功登录不能因为清理限流行 500。
      */
     public void recordSuccess(String account) {
-        if (account == null) return;
+        if (!settings.enabled() || account == null) return;
         deleteRow(account);
     }
 
     /**
-     * 重置密码成功等场景的解锁 + 清零（T10 钩子，由整合阶段在 ResetPasswordServiceImpl 成功路径调用）
+     * 重置密码成功等场景的解锁 + 清零（T10 钩子，由整合阶段在 ResetPasswordServiceImpl 成功路径调用）。
+     * <p>
+     * 开关关闭时直接返回、不碰库（理由同 {@link #recordSuccess(String)}）。
      */
     public void clear(String account) {
-        if (account == null) return;
+        if (!settings.enabled() || account == null) return;
         deleteRow(account);
     }
 
@@ -580,21 +630,24 @@ public class LoginThrottleService {
 
     /**
      * 重发登录验证码（带客户端 IP，用于 30 封/IP 的日上限）。
+     * <p>
+     * 邮箱一律以<b>账号存储邮箱</b>为准（码 key、收件人、脱敏展示同源）：请求里的 email 只做兜底，
+     * 否则 DB 邮箱列大小写不敏感而 {@link VerifyCodeKey} 区分大小写，登录/重发大小写不一致时码会永远对不上。
      */
     public boolean issueChallenge(String account, String email, String ip) {
         if (account == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
         long now = clock.getAsLong();
-        if (!settings.enabled()) throw challengeRequiredError(email, 0L);
+        String effectiveEmail = storedOrRequestEmail(account, email);
+        if (!settings.enabled()) throw challengeRequiredError(effectiveEmail, 0L);
         LoginThrottlePO row = findFresh(account, now);
         // 锁定优先于挑战态（规格 §5.3：锁定 → 429002）：锁定 SQL 会清 challenge_required，
         // 若先判挑战态，锁定账号会永远落到 401012，429002 不可达
         if (row != null && isLocked(row, now)) {
-            throw lockedError(row.getLockedUntil() - now, email != null ? email : emailOf(account));
+            throw lockedError(row.getLockedUntil() - now, effectiveEmail);
         }
         if (row == null || !isChallengeRequired(row)) {
-            throw challengeRequiredError(email, 0L);
+            throw challengeRequiredError(effectiveEmail, 0L);
         }
-        String effectiveEmail = email == null || email.isBlank() ? emailOf(account) : email;
         SendResult send = tryClaimSend(account, effectiveEmail, ip, now);
         return switch (send.outcome()) {
             case SENT -> true;
@@ -603,7 +656,7 @@ public class LoginThrottleService {
             case DAILY_LIMIT -> throw ApiException.withData(ErrorCode.LOGIN_IP_THROTTLED,
                     Map.of("retryAfterSeconds", ceilSeconds(send.remainingMillis())),
                     ceilMinutes(send.remainingMillis()));
-            case NOT_CHALLENGE -> throw challengeRequiredError(email, 0L);
+            case NOT_CHALLENGE -> throw challengeRequiredError(effectiveEmail, 0L);
             case SEND_FAILED -> throw ApiException.of(ErrorCode.MAIL_SEND_FAILED);
         };
     }
