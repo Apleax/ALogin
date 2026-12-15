@@ -6,7 +6,6 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.noear.solon.Solon;
 import org.noear.solon.annotation.SolonMain;
 import org.noear.solon.core.util.ResourceUtil;
-import org.noear.solon.web.cors.CrossFilter;
 
 import java.io.*;
 import java.net.URL;
@@ -61,11 +60,9 @@ public class App {
             Solon.cfg().loadAdd(permissionPath);
 
             String cross = Solon.cfg().get("cross.allow-origin", "*");
-            if (cross == null || cross.isBlank() || "*".equals(cross))
-                app.router().filter(-1, new CrossFilter().allowedOrigins("*"));
-            else app.router().filter(-1, new CrossFilter()
-                    .allowedOrigins(cross)
-                    .allowCredentials(true));
+            // CORS 精确白名单：index -1，OPTIONS 预检在此直接结束，不进入 Sa-Token 鉴权
+            app.router().filter(-1, new CorsFilter(cross));
+            log.info("CORS allow-origin={}", cross);
             log.info("ALogin Version: {}", Solon.cfg().get("solon.app.version"));
         });
     }
