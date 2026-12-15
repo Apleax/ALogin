@@ -117,6 +117,11 @@ Security:
     max-concurrent: 2
     # 排队超时（毫秒），超时返回 429004（默认 5000）
     queue-timeout-ms: 5000
+  # 安全响应头（B4-3）：全局 SecurityHeadersFilter 下发 XFO/XCTO/XXP/Referrer-Policy/Permissions-Policy/CSP
+  headers:
+    # 仅当为 true 时下发 Strict-Transport-Security: max-age=31536000; includeSubDomains；
+    # 生产 HSTS 已由 WAF 对 /api/web 提供，默认关闭，避免重复
+    hsts-enabled: false
 
 # 登录限流（账号级失败计数 + 邮箱验证码挑战 + 锁定）
 LoginThrottle:

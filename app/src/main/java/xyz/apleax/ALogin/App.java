@@ -60,9 +60,12 @@ public class App {
             Solon.cfg().loadAdd(permissionPath);
 
             String cross = Solon.cfg().get("cross.allow-origin", "*");
+            boolean hstsEnabled = Solon.cfg().getBool("Security.headers.hsts-enabled", false);
+            // 安全头过滤器放最外层（index -1000，低于 AppFitter 默认的 0），保证所有响应（含 4xx/5xx 信封与 OPTIONS）都带头
+            app.router().filter(-1000, new SecurityHeadersFilter(hstsEnabled));
             // CORS 精确白名单：index -1，OPTIONS 预检在此直接结束，不进入 Sa-Token 鉴权
             app.router().filter(-1, new CorsFilter(cross));
-            log.info("CORS allow-origin={}", cross);
+            log.info("CORS allow-origin={}；Security.headers.hsts-enabled={}", cross, hstsEnabled);
             log.info("ALogin Version: {}", Solon.cfg().get("solon.app.version"));
         });
     }
