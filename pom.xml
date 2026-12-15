@@ -51,6 +51,9 @@
         <damibus.version>2.0.5</damibus.version>
         <java-websocket-client.version>1.2</java-websocket-client.version>
         <hutool-crypto.version>5.8.48</hutool-crypto.version>
+        <!-- R-07/B1-1 本地补丁：非上游发布版，必须先执行 libs/smart-http-common-patch/build.py
+             安装到本地仓库；缺失时构建失败，不会静默回退到未打补丁的 2.5.22。 -->
+        <smart-http-common.version>2.5.22-alogin.1</smart-http-common.version>
     </properties>
 
     <dependencyManagement>
@@ -129,6 +132,13 @@
                 <groupId>org.noear</groupId>
                 <artifactId>java-websocket-ns</artifactId>
                 <version>${java-websocket-client.version}</version>
+            </dependency>
+            <!-- R-07/B1-1：smart-http-common 本地补丁版（PostInputStream.read 无进展递归 StackOverflowError）。
+                 源码/构建脚本/已构建 jar 见 libs/smart-http-common-patch/；自定义版本号锁定，禁止回退上游 2.5.22。 -->
+            <dependency>
+                <groupId>org.noear</groupId>
+                <artifactId>smart-http-common</artifactId>
+                <version>${smart-http-common.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.google.code.gson</groupId>
