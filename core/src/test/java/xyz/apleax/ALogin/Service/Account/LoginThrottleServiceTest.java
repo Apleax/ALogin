@@ -646,6 +646,60 @@ class LoginThrottleServiceTest {
         assertEquals(10, mailCount.get());
     }
 
+    @Test
+    void loginAutoSendBlockedBySharedEmailDayQuota() {
+        // 同一邮箱先被 ResetPassword 发满 10 封（不同 IP），登录自动发信必须被同一邮箱日计数器拦截
+        String account = "sd1";
+        String email = account + "@example.com";
+        for (int i = 0; i < 10; i++) {
+            verifyCodeQuotaService.reserve(VerifyCodeType.RESET_PASSWORD, email,
+                    "198.51.100." + (i + 1), now.get());
+        }
+        fail(account);
+        fail(account);
+        ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+        Map<String, Object> data = dataOf(blocked);
+        assertEquals(Boolean.FALSE, data.get("codeSent"), "共享邮箱日上限用尽后自动发信不得送出");
+        long retry = longOf(data.get("retryAfterSeconds"));
+        assertTrue(retry > 3_600, "邮箱日上限剩余秒应跨过短窗口：" + retry);
+        assertEquals(0, mailCount.get());
+        assertTrue(row(account).getChallengeRequired());
+        assertEquals(0, row(account).getSendCount(), "被共享配额拦截的自动发信不得消耗账号日上限");
+
+        ApiException explicit = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.issueChallenge(account, email, IP));
+        assertTrue(longOf(dataOf(explicit).get("retryAfterSeconds")) > 3_600);
+
+        // 另一个邮箱不受影响：另一个账号自动发信仍成功
+        enterChallenge("sd2");
+        assertEquals(1, mailCount.get());
+    }
+
+    @Test
+    void loginAutoSendBlockedBySharedIpDayQuota() {
+        // 3 个短窗口 ×10 封 Register 把共享 IP 日计数打满 30，登录自动发信必须被同一计数器拦截
+        for (int batch = 0; batch < 3; batch++) {
+            for (int i = 0; i < 10; i++) {
+                verifyCodeQuotaService.reserve(VerifyCodeType.REGISTER,
+                        "ipday-" + batch + "-" + i + "@example.com", IP, now.get());
+            }
+            now.addAndGet(minutes(60) + 1);
+        }
+        fail("id1");
+        fail("id1");
+        ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("id1", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertEquals(Boolean.FALSE, dataOf(blocked).get("codeSent"));
+        long retry = longOf(dataOf(blocked).get("retryAfterSeconds"));
+        assertTrue(retry > 3_600, "IP 日上限剩余秒应跨过短窗口：" + retry);
+        assertEquals(0, mailCount.get());
+        assertEquals(0, row("id1").getSendCount());
+
+        assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.issueChallenge("id1", "id1@example.com", IP));
+    }
+
     // ────────────────────── §5.3 重发入口：锁定优先于挑战态 ──────────────────────
 
     @Test

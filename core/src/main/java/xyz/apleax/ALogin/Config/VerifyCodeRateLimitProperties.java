@@ -9,11 +9,12 @@ import org.noear.solon.annotation.Managed;
  * 三种 {@code VerifyCode type}（Register / ResetPassword / Login）统一按来源维度限速：
  * <ul>
  *     <li>{@code per-ip-hour}：每个 IP 在 {@code window-minutes} 窗口内的发信上限（默认 10，三种类型合计）；</li>
- *     <li>{@code per-ip-day}：每个 IP 每天（24h 窗口）的发信上限（默认 30；Register/ResetPassword 由配额服务计数，
- *         Login 的日上限沿用 {@link LoginThrottleProperties#dailyLimitPerIp()}，避免同一次发信被两套计数重复扣减）；</li>
- *     <li>{@code per-email-day}：每个邮箱每天（24h 窗口）的发信上限（默认 10；Register/ResetPassword 由配额服务计数，
- *         Login 的每账号日上限沿用 {@link LoginThrottleProperties#dailyLimitPerAccount()}，账号与邮箱一一对应）。</li>
+ *     <li>{@code per-ip-day}：每个 IP 每天（24h 窗口）的发信上限（默认 30，三种类型合计，含登录挑战自动发信/重发）；</li>
+ *     <li>{@code per-email-day}：每个邮箱每天（24h 窗口）的发信上限（默认 10，三种类型合计；邮箱按小写归一，
+ *         登录用账号存储邮箱）。</li>
  * </ul>
+ * {@link LoginThrottleProperties} 的 {@code daily-limit-per-ip} / {@code daily-limit-per-account} 仍保留为
+ * 登录纵向的二次防御，但跨类型来源/邮箱日总上限由本配置统一承担。
  * 沿用 {@link LoginThrottleProperties} 的静态 {@code @Inject} 字段风格；数值项非正时回退默认值，
  * 避免手改配置写出 0 窗口/0 上限导致验证码永远 429003。
  *

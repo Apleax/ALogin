@@ -192,16 +192,17 @@ class VerifyCodeQuotaServiceTest {
     }
 
     @Test
-    void loginHourGrantSharesCounterWithRegisterAndReset() {
+    void loginTryReserveSharesHourCounterWithRegisterAndReset() {
         for (int i = 0; i < 5; i++) {
             quota.reserve(VerifyCodeType.REGISTER, "mix" + i + "@example.com", IP, now);
         }
         for (int i = 0; i < 5; i++) {
-            VerifyCodeQuotaService.HourGrant grant = quota.acquireHour(VerifyCodeType.LOGIN, IP, now);
-            assertTrue(grant.acquired(), "三种类型合计未到 10 次时登录发信应被允许");
+            assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, "login" + i + "@example.com", IP, now).allowed(),
+                    "三种类型合计未到 10 次时登录发信应被允许");
         }
-        VerifyCodeQuotaService.HourGrant blocked = quota.acquireHour(VerifyCodeType.LOGIN, IP, now);
-        assertFalse(blocked.acquired(), "三种类型合计到 10 次后登录发信必须被拦截");
+        VerifyCodeQuotaService.Reservation blocked =
+                quota.tryReserve(VerifyCodeType.LOGIN, "login-overflow@example.com", IP, now);
+        assertFalse(blocked.allowed(), "三种类型合计到 10 次后登录发信必须被拦截");
         assertTrue(blocked.retryAfterMillis() > 0 && blocked.retryAfterMillis() <= HOUR);
         // Register / ResetPassword 与 Login 共用同一短窗口计数器
         assertThrottled(() -> quota.reserve(VerifyCodeType.REGISTER, "mix-overflow@example.com", IP, now));
@@ -209,15 +210,52 @@ class VerifyCodeQuotaServiceTest {
     }
 
     @Test
-    void releasedHourGrantFreesOneSlotAgain() {
-        VerifyCodeQuotaService.HourGrant grant = quota.acquireHour(VerifyCodeType.LOGIN, IP, now);
-        assertTrue(grant.acquired());
-        quota.releaseHour(grant, now);
+    void refundedLoginReservationFreesSharedSlotsAgain() {
+        VerifyCodeQuotaService.Reservation reservation =
+                quota.tryReserve(VerifyCodeType.LOGIN, "login@example.com", IP, now);
+        assertTrue(reservation.allowed());
+        quota.refund(reservation.ticket(), now);
 
         for (int i = 0; i < 10; i++) {
-            assertTrue(quota.acquireHour(VerifyCodeType.LOGIN, IP, now).acquired());
+            assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, "login-" + i + "@example.com", IP, now).allowed());
         }
-        assertFalse(quota.acquireHour(VerifyCodeType.LOGIN, IP, now).acquired());
+        assertFalse(quota.tryReserve(VerifyCodeType.LOGIN, "login-11@example.com", IP, now).allowed());
+    }
+
+    @Test
+    void loginConsumesSharedEmailDayWithResetPassword() {
+        // 同一邮箱先被 ResetPassword 发满 10 封（不同 IP），再走 Login → 必须被共享邮箱日上限拦截
+        String email = "shared@example.com";
+        for (int i = 0; i < 10; i++) {
+            quota.reserve(VerifyCodeType.RESET_PASSWORD, email, "198.51.100." + (i + 1), now);
+        }
+        VerifyCodeQuotaService.Reservation blocked =
+                quota.tryReserve(VerifyCodeType.LOGIN, "SHARED@example.com", "198.51.100.200", now);
+        assertFalse(blocked.allowed(), "Login 必须与 ResetPassword 共用每邮箱日上限（大小写归一）");
+        assertTrue(blocked.retryAfterMillis() > HOUR, "邮箱日上限的剩余应跨过短窗口");
+        // 其它邮箱不受影响
+        assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, "other-shared@example.com", "198.51.100.201", now).allowed());
+        // 邮箱日窗口过期后恢复
+        now = START + DAY + 1;
+        assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, email, "198.51.100.202", now).allowed());
+    }
+
+    @Test
+    void loginConsumesSharedIpDayWithRegister() {
+        // 3 个短窗口 ×10 封 Register 把 IP 日计数打满 30，再走 Login → 被共享 IP 日上限拦截
+        for (int batch = 0; batch < 3; batch++) {
+            for (int i = 0; i < 10; i++) {
+                quota.reserve(VerifyCodeType.REGISTER, "ipday-" + batch + "-" + i + "@example.com", IP, now);
+            }
+            now += HOUR + 1;
+        }
+        VerifyCodeQuotaService.Reservation blocked =
+                quota.tryReserve(VerifyCodeType.LOGIN, "login-ipday@example.com", IP, now);
+        assertFalse(blocked.allowed(), "Login 必须与 Register 共用每 IP 日上限");
+        assertTrue(blocked.retryAfterMillis() > HOUR, "IP 日上限的剩余应跨过短窗口");
+        assertThrottled(() -> quota.reserve(VerifyCodeType.REGISTER, "ipday-over@example.com", IP, now));
+        // 其它 IP 不受影响
+        assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, "login-ipday@example.com", "203.0.113.250", now).allowed());
     }
 
     @Test
@@ -230,8 +268,8 @@ class VerifyCodeQuotaServiceTest {
         assertTrue(retryAfterSeconds(e) > HOUR / SECOND, "空 IP 时仍按邮箱日窗口拦截");
         // 未按 IP 计数：另一个邮箱不因“同一空 IP”被拦
         quota.reserve(VerifyCodeType.REGISTER, "no-ip-other@example.com", null, now);
-        // 空 IP 的登录发信不占 IP 短窗口
-        assertTrue(quota.acquireHour(VerifyCodeType.LOGIN, null, now).acquired());
+        // 空 IP 的登录发信不占 IP 维度，但仍计邮箱日
+        assertTrue(quota.tryReserve(VerifyCodeType.LOGIN, "no-ip-login@example.com", null, now).allowed());
     }
 
     @Test

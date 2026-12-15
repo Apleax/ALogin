@@ -334,32 +334,34 @@ public class LoginThrottleService {
     /**
      * 抢占账号的发信窗口并提交邮件：
      * <ul>
-     *     <li>B3-3：先占 <b>IP 短窗口</b>共用配额（三种 VerifyCode 类型合计 ≤ {@code VerifyCodeRateLimit.per-ip-hour}）</li>
+     *     <li>B3-3（统一口径）：先占<b>共享发信配额</b>的 IP 短窗口 + IP 日 + 邮箱日三个维度
+     *         （与 Register/ResetPassword 同一组计数器，跨三种类型合计受限）</li>
      *     <li>DB 原子 UPDATE 再抢 {@code challenge_sent_at}（同账号冷却内只放一封信）</li>
-     *     <li>再占 IP 的 24h 发信配额（登录自己的 30/IP/日上下限，与 B3-3 的 IP 日计数不重复）</li>
-     *     <li>任一后续步骤未真正发信 → 退还对应计数（含 IP 短窗口），但保留冷却时间（失败后可重试，不消耗日上限）</li>
+     *     <li>再占登录纵向自己的 24h IP 发信配额（{@code daily-limit-per-ip}=30/IP，二次防御）</li>
+     *     <li>任一后续步骤未真正发信 → 退还全部预留计数（共享三维 + 二次防御计数），
+     *         但保留冷却时间（失败后可重试，不消耗日上限）</li>
      * </ul>
      * <p>
-     * 登录的日上限仍由 {@link #tryAcquireIpSendQuota}（{@code daily-limit-per-ip}=30/IP/日）与
-     * {@code login_throttle.send_count}（{@code daily-limit-per-account}=10/账号/日）承担；
-     * 这里<b>不</b>调用 {@link VerifyCodeQuotaService#reserve} 的日/邮箱日计数，避免同一次发信被两套计数器重复扣减。
+     * 账号级 24h 发信上限仍由 {@code login_throttle.send_count}（{@code daily-limit-per-account}=10/账号）
+     * 在 DB 上原子校验，语义不变；共享配额（{@link VerifyCodeQuotaService}）是跨类型的统一口径。
      */
     private SendResult tryClaimSend(String account, String email, String ip, long now) {
         if (email == null || email.isBlank()) {
             log.warn("账号无可用邮箱，无法发送登录验证码，account={}", account);
             return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
         }
-        VerifyCodeQuotaService.HourGrant hourGrant =
-                verifyCodeQuotaService.acquireHour(VerifyCodeType.LOGIN, ip, now);
-        if (!hourGrant.acquired()) {
-            log.info("登录验证码发信被 IP 短窗口配额拦截，account={}，retryAfterSeconds={}",
-                    account, ceilSeconds(hourGrant.retryAfterMillis()));
-            return new SendResult(SendOutcome.DAILY_LIMIT, hourGrant.retryAfterMillis());
+        VerifyCodeQuotaService.Reservation reservation =
+                verifyCodeQuotaService.tryReserve(VerifyCodeType.LOGIN, email, ip, now);
+        if (!reservation.allowed()) {
+            log.info("登录验证码发信被统一发信配额拦截，account={}，retryAfterSeconds={}",
+                    account, ceilSeconds(reservation.retryAfterMillis()));
+            return new SendResult(SendOutcome.DAILY_LIMIT, reservation.retryAfterMillis());
         }
+        VerifyCodeQuotaService.SendTicket quotaTicket = reservation.ticket();
         int claimed = mapper().claimChallengeSend(account, now,
                 settings.resendCooldownMillis(), DAY_MILLIS, settings.dailyAccountLimit());
         if (claimed == 0) {
-            verifyCodeQuotaService.releaseHour(hourGrant, now);
+            verifyCodeQuotaService.refund(quotaTicket, now);
             LoginThrottlePO row = find(account);
             if (row == null || !isChallengeRequired(row)) {
                 return new SendResult(SendOutcome.NOT_CHALLENGE, 0L);
@@ -369,7 +371,7 @@ public class LoginThrottleService {
             return new SendResult(SendOutcome.DAILY_LIMIT, dailyAccountRemaining(row, now));
         }
         if (!tryAcquireIpSendQuota(ip, now)) {
-            verifyCodeQuotaService.releaseHour(hourGrant, now);
+            verifyCodeQuotaService.refund(quotaTicket, now);
             mapper().refundDailySend(account, now, now);
             return new SendResult(SendOutcome.DAILY_LIMIT, ipSendWindowRemaining(ip, now));
         }
@@ -380,13 +382,13 @@ public class LoginThrottleService {
             log.warn("生成验证码失败，email={}: {}", email, e.getMessage());
             mapper().refundDailySend(account, now, now);
             refundIpSendQuota(ip, now);
-            verifyCodeQuotaService.releaseHour(hourGrant, now);
+            verifyCodeQuotaService.refund(quotaTicket, now);
             return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
         }
         if (!submit(email, code)) {
             mapper().refundDailySend(account, now, now);
             refundIpSendQuota(ip, now);
-            verifyCodeQuotaService.releaseHour(hourGrant, now);
+            verifyCodeQuotaService.refund(quotaTicket, now);
             return new SendResult(SendOutcome.SEND_FAILED, settings.resendCooldownMillis());
         }
         return new SendResult(SendOutcome.SENT, 0L);

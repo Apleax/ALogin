@@ -153,11 +153,9 @@ LoginThrottle:
 VerifyCodeRateLimit:
   # 每个 IP 在 window-minutes 窗口内的发信上限（三种类型合计，含登录挑战的自动发信与重发）
   per-ip-hour: 10
-  # 每个 IP 每天（24h 窗口）的发信上限。适用于 Register/ResetPassword；
-  # Login 的日上限沿用 LoginThrottle.daily-limit-per-ip（30/IP/日），避免同一次发信被两套计数重复扣减
+  # 每个 IP 每天（24h 窗口）的发信上限（三种类型合计：Register / ResetPassword / Login）
   per-ip-day: 30
-  # 每个邮箱每天（24h 窗口）的发信上限。适用于 Register/ResetPassword；
-  # Login 的每账号日上限沿用 LoginThrottle.daily-limit-per-account（10/账号/日，账号与邮箱一一对应）
+  # 每个邮箱每天（24h 窗口）的发信上限（三种类型合计；邮箱按小写归一，登录用账号存储邮箱）
   per-email-day: 10
   # 短窗口时长（分钟），即 per-ip-hour 的统计窗口
   window-minutes: 60
