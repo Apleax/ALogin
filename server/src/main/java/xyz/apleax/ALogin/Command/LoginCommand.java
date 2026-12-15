@@ -31,6 +31,7 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.Account.LoginServiceImpl;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.PepperService;
@@ -231,7 +232,8 @@ public class LoginCommand extends Command implements LifecycleBean {
 
         SaTokenContextMockUtil.setMockContext();
         try {
-            StpUtil.login(account, LoginDevice.GAME.getKey());
+            // B5 DES-01 A：/l 与其它游戏登录入口统一走 game 键 AToken TTL 策略（设备键仍为 game）
+            GameATokenPolicy.login(account);
             StpUtil.getTokenSession().set("loginMethod", AccountType.EMAIL.getKey());
             // realIp 已在验密前计算（限流 IP 冷却用），此处直接复用
             boolean updated = accountService.update((new LambdaUpdateWrapper<AccountPO>()

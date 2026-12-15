@@ -18,7 +18,6 @@ import org.noear.solon.core.bean.LifecycleBean;
 import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.BindType;
-import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
@@ -27,6 +26,7 @@ import xyz.apleax.ALogin.POJO.PremiumDeviceCode;
 import xyz.apleax.ALogin.POJO.PremiumFlowStatus;
 import xyz.apleax.ALogin.POJO.PremiumProfile;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
 import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
@@ -355,7 +355,8 @@ public class PremiumServiceImpl implements LifecycleBean {
                 }
                 accountCache.invalidate(account);
             }
-            StpUtil.login(account, LoginDevice.GAME.getKey());
+            // B5 DES-01 A：正版自动登录/一键登录统一走 game 键 AToken TTL 策略
+            GameATokenPolicy.login(account);
             StpUtil.getTokenSession().set("loginMethod", AccountType.PREMIUM_UUID.getKey());
             Dami.bus().send("LoginEvent", loginEventPayload(account, token, StpUtil.getTokenValue()));
             log.info("正版登录成功，account={}, premiumUuid={}, name={}", account, profile.uuid(), profile.name());

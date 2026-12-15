@@ -209,7 +209,7 @@ class LoginThrottleServiceTest {
 
     private ApiException fail(String account) {
         return assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
-                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB_PC, IP, AccountType.EMAIL));
     }
 
     /**
@@ -237,7 +237,7 @@ class LoginThrottleServiceTest {
         fail(account);
         fail(account);
         assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB_PC, IP, AccountType.EMAIL));
     }
 
     private String codeOf(String account) {
@@ -267,7 +267,7 @@ class LoginThrottleServiceTest {
         assertEquals(0, mailCount.get());
 
         ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("u1", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("u1", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         LoginThrottlePO row = row("u1");
         assertEquals(3, row.getFailCount());
         assertTrue(row.getChallengeRequired(), "第 3 次失败必须进入挑战态");
@@ -302,13 +302,13 @@ class LoginThrottleServiceTest {
         assertEquals(3, row("u4").getFailCount());
 
         ApiException rejected = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.assertPasswordAttempt("u4", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("u4", LoginDevice.WEB_PC, IP));
         assertEquals(Boolean.FALSE, dataOf(rejected).get("codeSent"));
         assertEquals(1, mailCount.get(), "拒绝请求不应重复发信");
 
         // 防御路径：调用方没先 assert 就直接记录失败，也不能计数
         assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("u4", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("u4", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         assertEquals(3, row("u4").getFailCount(), "挑战态未验证时不得累计密码失败");
     }
 
@@ -333,7 +333,7 @@ class LoginThrottleServiceTest {
         assertEquals(1, row("u6").getWithCodeFailCount(), "码后第 1 次密码错误只计数不锁");
 
         ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.recordPasswordFailure("u6", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("u6", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         LoginThrottlePO row = row("u6");
         assertEquals(now.get() + minutes(10), row.getLockedUntil(), "码后第 2 次密码错误锁 10 分钟");
         assertFalse(row.getChallengeRequired(), "锁定后清挑战态");
@@ -343,17 +343,17 @@ class LoginThrottleServiceTest {
         // 锁定期间正确密码也不能验（assert 直接 429002）
         long lockUntil = row.getLockedUntil();
         ApiException stillLocked = assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB_PC, IP));
         assertEquals(600L, longOf(dataOf(stillLocked).get("retryAfterSeconds")));
 
         // 锁定时间不随请求递增
         now.addAndGet(minutes(5));
-        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP));
+        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u6", LoginDevice.WEB_PC, IP));
         assertEquals(lockUntil, row("u6").getLockedUntil(), "锁定截止时间不得被递增");
 
         // 锁定到期：整行删除，重新给 3 次机会（前 2 次仍只是 401005，不进挑战态）
         now.set(lockUntil + 1);
-        throttle.assertPasswordAttempt("u6", LoginDevice.WEB, IP);
+        throttle.assertPasswordAttempt("u6", LoginDevice.WEB_PC, IP);
         assertNull(row("u6"), "锁到期后整行删除");
         fail("u6");
         fail("u6");
@@ -364,11 +364,11 @@ class LoginThrottleServiceTest {
     @Test
     void graceExpiresAfterTenMinutes() {
         enterGrace("u7");
-        throttle.assertPasswordAttempt("u7", LoginDevice.WEB, IP);
+        throttle.assertPasswordAttempt("u7", LoginDevice.WEB_PC, IP);
 
         now.addAndGet(minutes(10) + 1);
         assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.assertPasswordAttempt("u7", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("u7", LoginDevice.WEB_PC, IP));
     }
 
     @Test
@@ -415,13 +415,13 @@ class LoginThrottleServiceTest {
         enterGrace("u11");
         fail("u11");
         assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.recordPasswordFailure("u11", LoginDevice.WEB, IP, AccountType.EMAIL));
-        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u11", LoginDevice.WEB, IP));
+                () -> throttle.recordPasswordFailure("u11", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
+        assertApiError(ErrorCode.LOGIN_LOCKED, () -> throttle.assertPasswordAttempt("u11", LoginDevice.WEB_PC, IP));
 
         // T10 钩子：重置密码成功后调用 clear
         throttle.clear("u11");
         assertNull(row("u11"), "重置密码解锁后整行删除");
-        throttle.assertPasswordAttempt("u11", LoginDevice.WEB, IP);
+        throttle.assertPasswordAttempt("u11", LoginDevice.WEB_PC, IP);
         fail("u11");
         assertEquals(1, row("u11").getFailCount(), "解锁后重新计数");
     }
@@ -449,6 +449,40 @@ class LoginThrottleServiceTest {
         assertEquals(3, row("g2").getFailCount(), "挑战态拒绝时不得计数");
     }
 
+    // ────────────────────────────── B5 三键：web_mobile 必须走原 WEB 分支，不得被当成游戏端 ──────────────────────────────
+
+    @Test
+    void webMobileThirdFailureEntersChallengeInsteadOfGameDirectLock() {
+        assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
+                () -> throttle.recordPasswordFailure("m1", LoginDevice.WEB_MOBILE, IP, AccountType.EMAIL));
+        assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
+                () -> throttle.recordPasswordFailure("m1", LoginDevice.WEB_MOBILE, IP, AccountType.EMAIL));
+        // 第 3 次：网页端进入邮箱挑战（401012），而不是游戏端的直接锁定（429002）
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("m1", LoginDevice.WEB_MOBILE, IP, AccountType.EMAIL));
+        LoginThrottlePO row = row("m1");
+        assertTrue(row.getChallengeRequired(), "web_mobile 第 3 次失败应进入挑战态");
+        assertNull(row.getLockedUntil(), "web_mobile 不得按游戏端直接锁定");
+        assertEquals(1, mailCount.get(), "进入挑战态应自动发一封验证码邮件");
+        // 挑战态且无宽限：web_mobile 也按网页端规则被 401012 拦截，不验密
+        assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.assertPasswordAttempt("m1", LoginDevice.WEB_MOBILE, IP));
+    }
+
+    @Test
+    void webMobileInGraceUsesWebPasswordAttemptAndCodeFailureLock() {
+        enterGrace("m2");
+        // 宽限期内 web_mobile 允许进入验密（若被误判为游戏端这里会抛 401012）
+        throttle.assertPasswordAttempt("m2", LoginDevice.WEB_MOBILE, IP);
+        // 宽限期后的密码失败按"验证码通过后再错 2 次锁定"的网页规则：第一次 401005，第二次 429002
+        assertApiError(ErrorCode.CREDENTIAL_MISMATCH,
+                () -> throttle.recordPasswordFailure("m2", LoginDevice.WEB_MOBILE, IP, AccountType.EMAIL));
+        assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.recordPasswordFailure("m2", LoginDevice.WEB_MOBILE, IP, AccountType.EMAIL));
+        assertApiError(ErrorCode.LOGIN_LOCKED,
+                () -> throttle.assertPasswordAttempt("m2", LoginDevice.WEB_MOBILE, IP));
+    }
+
     // ────────────────────────────── §8.1 #13 IP 冷却 ──────────────────────────────
 
     @Test
@@ -456,7 +490,7 @@ class LoginThrottleServiceTest {
         for (int i = 0; i < 10; i++) fail("ipacct" + i);
 
         ApiException throttled = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
-                () -> throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB_PC, IP));
         assertEquals(300L, longOf(dataOf(throttled).get("retryAfterSeconds")));
 
         LoginThrottlePO first = row("ipacct0");
@@ -464,11 +498,11 @@ class LoginThrottleServiceTest {
         assertEquals(1, first.getFailCount(), "IP 冷却不得改动账号计数");
 
         // 冷却只影响该 IP；且冷却期间即使账号没锁也挡住
-        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, "198.51.100.9");
+        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB_PC, "198.51.100.9");
 
         // 5 分钟后自动解除
         now.addAndGet(minutes(5) + 1);
-        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB, IP);
+        throttle.assertPasswordAttempt("ipacct0", LoginDevice.WEB_PC, IP);
     }
 
     // ────────────────────────────── §8.1 #14 并发 ──────────────────────────────
@@ -486,7 +520,7 @@ class LoginThrottleServiceTest {
                 futures.add(pool.submit(() -> {
                     start.await();
                     try {
-                        service.recordPasswordFailure("c1", LoginDevice.WEB, IP, AccountType.EMAIL);
+                        service.recordPasswordFailure("c1", LoginDevice.WEB_PC, IP, AccountType.EMAIL);
                         return ErrorCode.SUCCEED;
                     } catch (ApiException e) {
                         return e.errorCode();
@@ -566,7 +600,7 @@ class LoginThrottleServiceTest {
         fail("hq10");
         fail("hq10");
         ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("hq10", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("hq10", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         Map<String, Object> data = dataOf(challenge);
         assertEquals(Boolean.FALSE, data.get("codeSent"), "短窗口配额用尽后自动发信不得送出");
         long retry = longOf(data.get("retryAfterSeconds"));
@@ -641,7 +675,7 @@ class LoginThrottleServiceTest {
         fail("rq10");
         fail("rq10");
         ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("rq10", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("rq10", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         assertEquals(Boolean.FALSE, dataOf(blocked).get("codeSent"));
         assertEquals(10, mailCount.get());
     }
@@ -658,7 +692,7 @@ class LoginThrottleServiceTest {
         fail(account);
         fail(account);
         ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure(account, LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         Map<String, Object> data = dataOf(blocked);
         assertEquals(Boolean.FALSE, data.get("codeSent"), "共享邮箱日上限用尽后自动发信不得送出");
         long retry = longOf(data.get("retryAfterSeconds"));
@@ -689,7 +723,7 @@ class LoginThrottleServiceTest {
         fail("id1");
         fail("id1");
         ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("id1", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("id1", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         assertEquals(Boolean.FALSE, dataOf(blocked).get("codeSent"));
         long retry = longOf(dataOf(blocked).get("retryAfterSeconds"));
         assertTrue(retry > 3_600, "IP 日上限剩余秒应跨过短窗口：" + retry);
@@ -708,7 +742,7 @@ class LoginThrottleServiceTest {
         enterGrace("lock1");
         fail("lock1");
         assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.recordPasswordFailure("lock1", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("lock1", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         LoginThrottlePO locked = row("lock1");
         assertTrue(locked.getLockedUntil() > now.get());
         assertFalse(locked.getChallengeRequired(), "锁定后 challenge_required=FALSE，重发入口不能因此落到 401012");
@@ -729,13 +763,13 @@ class LoginThrottleServiceTest {
         enterGrace("lock2");
         fail("lock2");
         assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.recordPasswordFailure("lock2", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("lock2", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         LoginThrottlePO before = row("lock2");
         assertEquals(3, before.getFailCount());
         int mailsBefore = mailCount.get();
 
         ApiException locked = assertApiError(ErrorCode.LOGIN_LOCKED,
-                () -> throttle.assertPasswordAttempt("lock2", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("lock2", LoginDevice.WEB_PC, IP));
         assertEquals(600L, longOf(dataOf(locked).get("retryAfterSeconds")));
         LoginThrottlePO after = row("lock2");
         assertEquals(before.getFailCount(), after.getFailCount(), "锁定态 assert 不得计数");
@@ -753,13 +787,13 @@ class LoginThrottleServiceTest {
         now.addAndGet(seconds(1));
 
         ApiException fromAssert = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.assertPasswordAttempt("sec1", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("sec1", LoginDevice.WEB_PC, IP));
         long assertRetry = longOf(dataOf(fromAssert).get("retryAfterSeconds"));
         assertEquals(59L, assertRetry, "ceil((60000-1000)/1000)=59 秒");
         assertTrue(assertRetry > 0 && assertRetry < 600, "401012 必须给秒；毫秒回归会 ≥1000");
 
         ApiException fromFailure = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("sec1", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("sec1", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         assertEquals(59L, longOf(dataOf(fromFailure).get("retryAfterSeconds")), "防御分支同样必须给秒");
 
         ApiException cooldown = assertApiError(ErrorCode.VERIFY_CODE_FREQUENT,
@@ -778,7 +812,7 @@ class LoginThrottleServiceTest {
                 + " WHERE account = 'auto1'");
 
         ApiException error = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("auto1", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("auto1", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         Map<String, Object> data = dataOf(error);
         assertEquals(Boolean.FALSE, data.get("codeSent"));
         assertEquals(59L, longOf(data.get("retryAfterSeconds")), "自动发信遇冷却的 401012 也必须是秒");
@@ -797,7 +831,7 @@ class LoginThrottleServiceTest {
                 () -> {
                     fail("s1");
                     fail("s1");
-                    throttle.recordPasswordFailure("s1", LoginDevice.WEB, IP, AccountType.EMAIL);
+                    throttle.recordPasswordFailure("s1", LoginDevice.WEB_PC, IP, AccountType.EMAIL);
                 });
         assertEquals(Boolean.FALSE, dataOf(challenge).get("codeSent"));
         LoginThrottlePO row = row("s1");
@@ -824,7 +858,7 @@ class LoginThrottleServiceTest {
 
     @Test
     void unknownAccountCreatesNoRowAndSendsNoMail() {
-        throttle.assertPasswordAttempt("ghost", LoginDevice.WEB, IP);
+        throttle.assertPasswordAttempt("ghost", LoginDevice.WEB_PC, IP);
         assertFalse(throttle.isChallengeActive("ghost"));
         assertNull(row("ghost"), "未知账号不得建行");
         assertEquals(0, mailCount.get());
@@ -884,12 +918,12 @@ class LoginThrottleServiceTest {
 
         // 401012 的脱敏邮箱同样来自存储邮箱
         ApiException rejected = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.assertPasswordAttempt("case1", LoginDevice.WEB, IP));
+                () -> throttle.assertPasswordAttempt("case1", LoginDevice.WEB_PC, IP));
         assertEquals("M***@test.local", dataOf(rejected).get("email"));
 
         // 用存储邮箱的码校验；传入大小写不同的请求邮箱也应通过
         throttle.recordChallengeVerified("case1", "mixed@test.local", codeOfEmail(stored));
-        throttle.assertPasswordAttempt("case1", LoginDevice.WEB, IP); // 宽限内不抛
+        throttle.assertPasswordAttempt("case1", LoginDevice.WEB_PC, IP); // 宽限内不抛
     }
 
     @Test
@@ -922,7 +956,7 @@ class LoginThrottleServiceTest {
         fail("case3");
         fail("case3");
         ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
-                () -> throttle.recordPasswordFailure("case3", LoginDevice.WEB, IP, AccountType.EMAIL));
+                () -> throttle.recordPasswordFailure("case3", LoginDevice.WEB_PC, IP, AccountType.EMAIL));
         assertEquals(Boolean.FALSE, dataOf(challenge).get("codeSent"), "存储邮箱缺失时自动发信失败");
         assertEquals(0, sentEmails.size());
 

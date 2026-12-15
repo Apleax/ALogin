@@ -24,7 +24,6 @@ import xyz.apleax.ALogin.BO.LoginBO;
 import xyz.apleax.ALogin.Config.ClientIpProperties;
 import xyz.apleax.ALogin.ConvertMapper.VOtoBOConvert;
 import xyz.apleax.ALogin.Enum.AccountType;
-import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.Enum.VerifyCodeType;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
@@ -32,6 +31,7 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
+import xyz.apleax.ALogin.Service.Account.LoginDeviceResolver;
 import xyz.apleax.ALogin.Service.Account.VerifyCodeQuotaService;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
@@ -174,7 +174,7 @@ public class Account {
         }
         if (loginBO != null) {
             loginBO.setReal_ip(resolveClientIp(ctx));
-            loginBO.setDevice(resolveDevice(token, ctx));
+            applyResolvedDevice(loginBO, token, ctx);
         }
         return accountService.login(loginBO, token);
     }
@@ -198,27 +198,33 @@ public class Account {
     }
 
     /**
-     * 判定本次登录的设备（终端）类型：只信服务端可验证的信号，不接受客户端自报。
+     * 判定本次登录的设备（终端）类型并记录内部代发标记：只信服务端可验证的信号，不接受客户端自报。
      * <ul>
-     *     <li>带<b>可解析的</b>进服会话临时 token（{@code POST /Login?token=...}）→ Java 客户端</li>
-     *     <li>带内部密钥头（仅 Geyser 扩展持有 {@code X-ALogin-Key}）→ 基岩客户端</li>
-     *     <li>其余 → 网页/前端</li>
+     *     <li>带<b>可解析的</b>进服会话临时 token（{@code POST /Login?token=...}）→ {@code game} 键（Java 客户端）</li>
+     *     <li>带内部密钥头（仅 Geyser 扩展持有 {@code X-ALogin-Key}）且校验通过 → {@code game} 键（基岩，合并入 game），
+     *         并通过 {@link LoginBO#setInternalProxy(boolean)} 打独立内部标记（跳过 {@code last_login_ip} 写入）</li>
+     *     <li>其余 → {@code web_mobile}/{@code web_pc}：{@code Sec-CH-UA-Mobile: ?1} 优先，其次移动 UA，默认 {@code web_pc}</li>
      * </ul>
      * 临时 token 只判断"非空"不够：该参数完全由调用方控制，随便填一个字符串就能自报成 GAME 端，
      * 于是必须先用 {@link SaTempUtil} 解析，解析不出来才降级为网页端。
      */
-    private LoginDevice resolveDevice(String gameToken, Context ctx) {
-        if (gameToken != null && !gameToken.isBlank()) {
-            if (SaTempUtil.parseToken(gameToken, UUID.class) != null) return LoginDevice.GAME;
+    private void applyResolvedDevice(LoginBO loginBO, String gameToken, Context ctx) {
+        LoginDeviceResolver.Resolution resolution = LoginDeviceResolver.resolve(
+                gameToken,
+                candidate -> SaTempUtil.parseToken(candidate, UUID.class) != null,
+                ctx.header(KEY_HEADER),
+                assertionService::matchesSharedKey,
+                ctx.header(LoginDeviceResolver.HEADER_SEC_CH_UA_MOBILE),
+                ctx.header(LoginDeviceResolver.HEADER_USER_AGENT));
+        if (resolution.gameTokenRejected()) {
             log.warn("进服临时 token 无法解析（已过期、已消费或伪造），本次按网页端处理");
         }
-        String internalKey = ctx.header(KEY_HEADER);
-        if (internalKey != null && !internalKey.isBlank()) {
-            if (assertionService.matchesSharedKey(internalKey)) return LoginDevice.BEDROCK;
+        if (resolution.internalKeyRejected()) {
             // 密钥未配置（isEnabled()==false）或值不一致：基岩端会静默退化成网页端，留痕便于排查
             log.warn("内部密钥头 {} 校验未通过（Premium.assertion.secret 未配置或值不一致），本次按网页端处理", KEY_HEADER);
         }
-        return LoginDevice.WEB;
+        loginBO.setDevice(resolution.device());
+        loginBO.setInternalProxy(resolution.internalProxy());
     }
 
     /**

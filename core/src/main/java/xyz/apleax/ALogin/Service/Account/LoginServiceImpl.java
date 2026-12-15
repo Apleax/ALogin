@@ -106,7 +106,7 @@ public class LoginServiceImpl {
             log.debug("拒绝 UUID 登录尝试，realIp={}", loginBO.getReal_ip());
             throw ApiException.of(ErrorCode.LOGIN_TYPE_UNSUPPORTED);
         }
-        LoginDevice device = loginBO.getDevice() == null ? LoginDevice.WEB : loginBO.getDevice();
+        LoginDevice device = loginBO.getDevice() == null ? LoginDevice.WEB_PC : loginBO.getDevice();
         String rawPassword = loginBO.getPassword();
         if (rawPassword == null || rawPassword.isEmpty()) throw ApiException.of(ErrorCode.PASSWORD_EMPTY);
         String realIp = loginBO.getReal_ip();
@@ -138,7 +138,7 @@ public class LoginServiceImpl {
                 return tokenInfo;
             }
             if (storedIp != null && storedIp.equals(realIp)) {
-                log.info("当前会话 device={} 与本次登录 device={} 不一致，为 {} 端新建会话，account={}",
+                log.info("当前会话 device={} 与本次登录 device={} 不一致，为 {} 新建会话，account={}",
                         StpUtil.getLoginDeviceType(), device.getKey(), device.getValue(), account);
             } else {
                 log.warn("检测到异地登录，废弃当前 token，account={}, oldIp={}, newIp={}",
@@ -206,10 +206,12 @@ public class LoginServiceImpl {
         // 红队 A#1：升级用 CAS 守卫，登录期间密码被重置时放弃升级、保留新密码）
         upgradePepperIfNeeded(account, rawPassword, storedPassword, storedSalt, pepperVersion, storedAlgorithm);
 
-        if (device == LoginDevice.BEDROCK) {
-            // 基岩版这次请求由 Geyser 扩展代发（device 只有在 X-ALogin-Key 校验通过时才会是 BEDROCK），
-            // 因此 real_ip 是扩展所在机器而不是玩家：写进 lastLoginIp 会污染数据，
-            // 也会给"同 IP 复用当前会话"的免密快捷路径一个假判据，这里只记日志不落库
+        if (loginBO.isInternalProxy()) {
+            // 基岩版这次请求由 Geyser 扩展代发（internalProxy 只在 X-ALogin-Key 校验通过时由
+            // Account.resolveDevice 置位，不是 VO 字段），因此 real_ip 是扩展所在机器而不是玩家：写进
+            // lastLoginIp 会污染数据，也会给"同 IP 复用当前会话"的免密快捷路径一个假判据，这里只记日志不落库。
+            // B5 DES-01 M2：基岩已合并到 game 键，且此分支的 accountType 是 EMAIL/ACCOUNT，不能按设备键或
+            // loginMethod 推断，只能用该独立内部标记。
             log.info("基岩版登录由扩展代发，跳过 lastLoginIp 更新，account={}, real_ip={}", account, realIp);
         } else {
             boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
@@ -222,7 +224,13 @@ public class LoginServiceImpl {
             accountCache.invalidate(account);
         }
 
-        StpUtil.login(account, device.getKey());
+        if (device == LoginDevice.GAME) {
+            // B5 DES-01 A：game 键 AToken 统一走缩短 TTL 的策略（timeout/activeTimeout 由可选配置决定）；
+            // 网页键（web_pc/web_mobile）继续使用全局 30 天 / 2 天配置。
+            GameATokenPolicy.login(account);
+        } else {
+            StpUtil.login(account, device.getKey());
+        }
         StpUtil.getTokenSession().set("loginMethod", accountType.getKey());
         log.info("登录成功，email={}, mcUuid={}, loginMethod={}, device={}",
                 accountPO.getEmail(), accountPO.getMcUuid(), accountType.getKey(), device.getKey());

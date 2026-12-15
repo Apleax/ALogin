@@ -122,6 +122,18 @@ Security:
     # 仅当为 true 时下发 Strict-Transport-Security: max-age=31536000; includeSubDomains；
     # 生产 HSTS 已由 WAF 对 /api/web 提供，默认关闭，避免重复
     hsts-enabled: false
+  # game 键 AToken（/l、/Login?token=<Token>、正版自动登录、基岩免密/表单登录）生命周期（B5 DES-01 A）
+  # 仅作用于 game 键 AToken；网页 web_pc/web_mobile 键仍使用 app.yml 全局 timeout/active-timeout（30 天 / 2 天闲置）。
+  # 两项均为可选：缺省、空白、非数字或 ≤0 时回退默认值 86400 / 86400（不新增必填配置）。
+  # active-timeout-seconds 与 timeout-seconds 对齐为 86400s：Sa-Token 1.46 的 getLoginIdByToken（/GameProfile
+  # 校验路径）不刷新 last-active，若闲置窗口短于玩家重连/换服间隔（如 2 小时），在线时长超过窗口后重连会被冻结
+  # 断链（404008）；对齐后保持"登录后 24 小时绝对有效"语义。
+  # 生效前提：app.yml 的 sa-token.dynamic-active-timeout: true（已开启；关闭时 Sa-Token 会忽略 per-token activeTimeout）。
+  game-atoken:
+    # game 键 AToken 绝对有效期（秒）
+    timeout-seconds: 86400
+    # game 键 AToken 闲置冻结窗口（秒）
+    active-timeout-seconds: 86400
 
 # 登录限流（账号级失败计数 + 邮箱验证码挑战 + 锁定）
 LoginThrottle:

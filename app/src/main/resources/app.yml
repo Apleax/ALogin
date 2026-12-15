@@ -38,6 +38,10 @@ sa-token:
   active-timeout: 172800
   is-share: false
   is-concurrent: false
+  # B5 DES-01：启用 per-token 动态 activeTimeout——game 键 AToken 由 SaLoginParameter 指定
+  # Security.game-atoken.* 的较短生命周期；网页键未指定 activeTimeout，仍回退全局 active-timeout（172800）。
+  # 不修改全局 timeout/active-timeout/is-concurrent/is-share，也不改日志级别。
+  dynamic-active-timeout: true
   # 自动续签
   auto-renew: true
   isPrint: false

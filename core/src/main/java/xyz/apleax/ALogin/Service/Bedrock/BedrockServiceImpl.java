@@ -12,13 +12,13 @@ import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.BindType;
-import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.Handoff;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
 
@@ -74,7 +74,8 @@ public class BedrockServiceImpl {
             throw ApiException.of(ErrorCode.AUTO_LOGIN_DISABLED);
         if (name != null && !name.isBlank() && !Objects.equals(name, accountPO.getBedrockName()))
             updateBedrockName(account, name);
-        StpUtil.login(account, LoginDevice.BEDROCK.getKey());
+        // B5 DES-01：基岩合并到 game 键（Java/基岩同 game 互顶），并走统一的 game 键 AToken TTL 策略
+        GameATokenPolicy.login(account);
         StpUtil.getTokenSession().set("loginMethod", AccountType.BEDROCK_XUID.getKey());
         log.info("基岩版免密登录，account={}, xuid={}, name={}", account, xuid, name);
         return StpUtil.getTokenInfo().getTokenValue();

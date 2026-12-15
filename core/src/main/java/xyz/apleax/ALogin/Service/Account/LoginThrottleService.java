@@ -412,7 +412,8 @@ public class LoginThrottleService {
         }
         if (!isChallengeRequired(row)) return;
         // 挑战态：游戏端一律不验密（规格 §3.2），网页端仅在码通过后的 10 分钟宽限期内允许验密
-        if (device != LoginDevice.WEB || !inGrace(row, now)) {
+        // B5 三键：web_pc 与 web_mobile 都按网页端处理，仅 game（或 null/未知）走非网页分支
+        if (device == null || !device.isWeb() || !inGrace(row, now)) {
             throw challengeRequiredError(emailOf(account), resendCooldownSeconds(row, now));
         }
     }
@@ -424,7 +425,7 @@ public class LoginThrottleService {
      * 调用方直接让它冒泡即可，不要吞掉。
      *
      * @param account     账号
-     * @param device      设备类型；非 WEB 端第 3 次失败直接锁定，不进入挑战态
+     * @param device      设备类型；非网页端（game，或 null/未知）第 3 次失败直接锁定，不进入挑战态
      * @param ip          客户端 IP（可为空，仅用于 IP 冷却）
      * @param accountType 登录方式（决定 401005 文案里的"邮箱/账号"）
      */
@@ -455,8 +456,8 @@ public class LoginThrottleService {
         }
         LoginThrottlePO after = find(account);
         int failCount = after == null || after.getFailCount() == null ? 1 : after.getFailCount();
-        if (device != null && device != LoginDevice.WEB && failCount >= settings.challengeFailures()) {
-            // 游戏端：不进入挑战态，直接锁 10 分钟
+        if (device != null && !device.isWeb() && failCount >= settings.challengeFailures()) {
+            // 游戏端（game）：不进入挑战态，直接锁 10 分钟；web_pc/web_mobile 均走下方网页端挑战流程
             mapper().lockAfterWindowFailures(account, now, now + settings.lockMillis(),
                     settings.challengeFailures());
             LoginThrottlePO lockedRow = find(account);
