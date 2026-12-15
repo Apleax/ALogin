@@ -31,6 +31,7 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.LoginServiceImpl;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.PepperService;
 import xyz.apleax.ALogin.Service.Account.PepperUpgradeWriter;
@@ -166,18 +167,19 @@ public class LoginCommand extends Command implements LifecycleBean {
      * 校验并完成登录，写入进服 cookie 后转移玩家；密码按账号记录的算法验证（存量账号可能使用旧算法）
      */
     private void doLogin(Player player, String emailStr, String passwordStr) {
+        // realIp 前移：验密前就要用于 IP 冷却（规格 §3.3），未知账号分支同样要计入 IP 维度并受冷却约束（B3-2）；
+        // 只取纯 IP，InetSocketAddress#toString 会带 "/" 和端口
+        String realIp = ((InetSocketAddress) player.getPlayerConnection().getRemoteAddress()).getHostString();
         String account = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, emailStr));
         if (account == null) {
-            player.sendMessage(AccountType.EMAIL.getValue() + "不存在");
+            replyUnknownAccount(player, realIp);
             return;
         }
         AccountPO accountPO = accountCache.get(account);
         if (accountPO == null) {
-            player.sendMessage(AccountType.EMAIL.getValue() + "不存在");
+            replyUnknownAccount(player, realIp);
             return;
         }
-        // realIp 前移：验密前就要用于 IP 冷却（规格 §3.3）；只取纯 IP，InetSocketAddress#toString 会带 "/" 和端口
-        String realIp = ((InetSocketAddress) player.getPlayerConnection().getRemoteAddress()).getHostString();
 
         Integer pepperVersion;
         String storedAlgorithm;
@@ -210,7 +212,8 @@ public class LoginCommand extends Command implements LifecycleBean {
             if (!accountPO.getPassword().equals(passwordHex)) {
                 // 由限流服务按 §3.2 判定：普通失败 401005；第 3 次失败直接锁定 429002。契约上总是抛异常。
                 throttle.recordPasswordFailure(account, LoginDevice.GAME, realIp);
-                player.sendMessage(AccountType.EMAIL.getValue() + "或密码错误"); // 防御：正常不可达
+                // 防御：正常不可达；文案与"未知邮箱"分支必须完全一致（B3-2）
+                player.sendMessage(credentialMismatchMessage());
                 return;
             }
             // 密码正确：删除限流行（清零窗口计数；游戏端第 3 次失败会直接锁定，成功必须解锁）
@@ -306,6 +309,34 @@ public class LoginCommand extends Command implements LifecycleBean {
         if (upgraded) {
             log.info("游戏端账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
         }
+    }
+
+    /**
+     * B3-2：游戏端"未知邮箱 / 账号对象缺失"分支——与"已知账号错密码"完全一致的文案与成本：
+     * 先判 IP 冷却，再跑一次 dummy Argon2（固定输入、走闸门、常量时间比较、结果忽略），
+     * 只计入 IP 维度失败（不建 login_throttle 行、不触发挑战/锁定），最后回统一文案。
+     * <p>
+     * 与网页登录 {@code LoginServiceImpl#unknownAccountFailure} 同一套语义；429003/429004 仍走既有文案映射。
+     */
+    private void replyUnknownAccount(Player player, String realIp) {
+        try {
+            // 冷却中快速失败（不跑 dummy，避免冷却期被用来放大 Argon2 消耗）
+            throttle.assertIpNotCooling(realIp);
+            LoginServiceImpl.dummyPasswordCheck(argon2Gate, pepper, selector);
+            throttle.recordUnknownAccountFailure(realIp);
+            player.sendMessage(credentialMismatchMessage());
+        } catch (ApiException e) {
+            if (!sendApiFailure(player, e)) throw e;
+        }
+    }
+
+    /**
+     * 401005 的统一玩家文案（未知邮箱与已知账号错密码两个分支必须都用它，保证逐字一致）。
+     * <p>
+     * 包级可见供单测直接断言"两个分支用的是同一文案"。
+     */
+    static String credentialMismatchMessage() {
+        return gameFailureMessage(ErrorCode.CREDENTIAL_MISMATCH, null);
     }
 
     /**

@@ -24,6 +24,8 @@ import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -40,6 +42,12 @@ public class LoginServiceImpl {
      * 升级目标算法：pepper 只与 Argon2 组合
      */
     private static final String ALGORITHM_ARGON2 = "ARGON2";
+    /**
+     * B3-2：未知账号 dummy Argon2 的固定输入（只为消耗与真实校验相近的时间，结果丢弃）
+     */
+    private static final String DUMMY_PASSWORD = "b3-2-dummy-password";
+    private static final String DUMMY_SALT = "0123456789abcdef0123456789abcdef";
+    private static final String DUMMY_TARGET_HASH = "0".repeat(128);
 
     private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
@@ -110,10 +118,13 @@ public class LoginServiceImpl {
         String account = getAccountId(loginBO, accountType);
         if (account == null) {
             log.debug("登录失败：账号不存在，type={}, realIp={}", accountType, realIp);
-            throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
+            throw unknownAccountFailure(accountType, realIp);
         }
         AccountPO accountPO = accountCache.get(account);
-        if (accountPO == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
+        if (accountPO == null) {
+            log.debug("登录失败：账号对象不存在（索引命中但账号表无行），account={}", account);
+            throw unknownAccountFailure(accountType, realIp);
+        }
 
         String currentLoginId = StpUtil.isLogin() ? StpUtil.getLoginIdAsString() : null;
         if (account.equals(currentLoginId)) {
@@ -219,6 +230,64 @@ public class LoginServiceImpl {
         // 本次登录刚生成的 token 随事件下发，避免下游按 account 反查"最后一个 token"取错端
         dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
         return tokenInfo;
+    }
+
+    /**
+     * B3-2 / R-04：账号不存在时的统一失败编排——先做 IP 冷却判定，再跑一次与真实校验同成本的 dummy Argon2，
+     * 最后只计入 <b>IP 维度</b>失败（不创建 {@code login_throttle} 行、不触发挑战/锁定），返回 401005。
+     * <p>
+     * 这样"已知账号错密码"与"未知账号"在响应码/文案/耗时上不可可靠区分；IP 维度失败与已知账号一致，
+     * 未知账号尝试同样会触发/受制于 IP 冷却（429003）。
+     *
+     * @return 401005（CREDENTIAL_MISMATCH，按登录方式带"邮箱/账号"文案）；调用方直接抛出
+     */
+    private ApiException unknownAccountFailure(AccountType accountType, String realIp) {
+        // 冷却中快速失败：与已知账号一致（不跑 dummy，避免冷却期被用来放大 Argon2 消耗）
+        throttle.assertIpNotCooling(realIp);
+        dummyPasswordCheck(argon2Gate, pepper, selector);
+        throttle.recordUnknownAccountFailure(realIp);
+        return ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
+    }
+
+    /**
+     * 未知账号的 dummy Argon2（B3-2）：固定 dummy salt + 固定目标哈希，pepper 启用且 current secret 可用时带 secret，
+     * 必须走 {@link Argon2Gate}（受并发上限约束），最后做<b>常量时间比较</b>并忽略结果。
+     * <p>
+     * 抽成 public static 是为了让游戏端 {@code LoginCommand} 的"未知邮箱"分支复用同一实现，
+     * 保证两个入口的耗时补偿一致。Argon2 加密器未注册（或参数异常）时静默跳过——那只影响耗时对齐，
+     * 不能改变 401005 的返回值。
+     */
+    public static void dummyPasswordCheck(Argon2Gate argon2Gate, PepperService pepper, EncryptorSelector selector) {
+        PasswordEncryptor hasher = selector == null ? null : selector.select(ALGORITHM_ARGON2);
+        if (hasher == null || argon2Gate == null) {
+            log.debug("dummy Argon2 跳过：Argon2 加密器未注册");
+            return;
+        }
+        byte[] secret = null;
+        if (pepper != null && pepper.enabled()) {
+            try {
+                int currentVersion = pepper.current();
+                byte[] currentSecret = pepper.secret(currentVersion);
+                if (currentSecret != null) secret = currentSecret;
+            } catch (RuntimeException e) {
+                log.debug("dummy Argon2：读取 pepper current secret 失败，按无 secret 计算：{}", e.getMessage());
+            }
+        }
+        byte[] finalSecret = secret;
+        try {
+            String hash = finalSecret == null
+                    ? argon2Gate.call(() -> hasher.encrypt(DUMMY_PASSWORD, DUMMY_SALT))
+                    : argon2Gate.call(() -> hasher.encrypt(DUMMY_PASSWORD, DUMMY_SALT, finalSecret));
+            // 常量时间比较，结果刻意忽略：只为消耗与真实验密同量级的时间
+            MessageDigest.isEqual(
+                    hash == null ? new byte[0] : hash.getBytes(StandardCharsets.UTF_8),
+                    DUMMY_TARGET_HASH.getBytes(StandardCharsets.UTF_8));
+        } catch (ApiException e) {
+            // 闸门排队超时 429004：与已知账号一致地向上抛出，不能被吞成 401005
+            throw e;
+        } catch (RuntimeException e) {
+            log.warn("dummy Argon2 计算失败（忽略，仍按账号/密码错误返回）：{}", e.toString());
+        }
     }
 
     /**

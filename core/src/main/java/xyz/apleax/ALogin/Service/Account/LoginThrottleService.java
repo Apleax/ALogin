@@ -496,6 +496,24 @@ public class LoginThrottleService {
     }
 
     /**
+     * B3-2：记录一次"账号不存在"的登录失败——<b>只计入 IP 维度</b>（达到阈值同样进入 IP 冷却），
+     * <b>绝不创建</b> {@code login_throttle} 行、不触发账号挑战/锁定。
+     * <p>
+     * 与已知账号的 IP 维度语义保持一致：冷却中先抛 429003（data.retryAfterSeconds）；
+     * 本次失败达到阈值时只记日志，下一次请求开始返回 429003（与 {@link #recordPasswordFailure} 的 IP 冷却一致）。
+     * 限流开关关闭 / 空 IP 时 no-op。
+     *
+     * @param ip 已解析的客户端 IP（可为空）
+     * @throws ApiException 429003（IP 冷却中）
+     */
+    public void recordUnknownAccountFailure(String ip) {
+        if (!settings.enabled() || ip == null || ip.isBlank()) return;
+        long now = clock.getAsLong();
+        assertIpNotCooling(ip, now);
+        recordIpFailure(ip, now);
+    }
+
+    /**
      * 验证码通过后的密码失败：with_code_fail_count += 1，达到阈值锁定 10 分钟并清挑战态
      */
     private ApiException recordChallengeFailure(String account, AccountType type, long now) {

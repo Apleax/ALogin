@@ -85,6 +85,14 @@ class GameLoginFailureMessageTest {
     }
 
     @Test
+    void unknownEmailBranchUsesExactlyTheSameTextAsWrongPassword() {
+        // B3-2：游戏 /l 的"未知邮箱"与"已知账号错密码"两个分支必须逐字一致（"邮箱不存在"不得再出现）
+        assertEquals("邮箱或密码错误", LoginCommand.credentialMismatchMessage());
+        assertEquals(LoginCommand.gameFailureMessage(ErrorCode.CREDENTIAL_MISMATCH, null),
+                LoginCommand.credentialMismatchMessage());
+    }
+
+    @Test
     void lockedWithNullDataFallsBackToOneMinute() {
         assertEquals("账号已锁定，请 1 分钟后重试，或到网页重置密码",
                 LoginCommand.gameFailureMessage(ErrorCode.LOGIN_LOCKED, null));

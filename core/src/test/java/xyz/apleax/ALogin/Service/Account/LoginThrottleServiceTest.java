@@ -586,6 +586,43 @@ class LoginThrottleServiceTest {
         assertEquals(11, mailCount.get());
     }
 
+    // ────────────── B3-2：未知账号只计 IP 维度、不建行/不挑战/不发信 ──────────────
+
+    @Test
+    void unknownAccountFailuresOnlyCountIpAndCreateNoRow() {
+        for (int i = 0; i < 10; i++) {
+            throttle.recordUnknownAccountFailure(IP);
+        }
+        assertEquals(0, rowCount(), "未知账号不得创建 login_throttle 行（不触发挑战/锁定）");
+        assertEquals(0, mailCount.get(), "未知账号不得发信");
+
+        // 第 11 次 → 与已知账号一致地进入 IP 冷却 429003
+        ApiException throttled = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.recordUnknownAccountFailure(IP));
+        assertEquals(300L, longOf(dataOf(throttled).get("retryAfterSeconds")));
+        assertEquals(0, rowCount());
+
+        // 冷却只影响该 IP：其它 IP 仍可记录
+        throttle.recordUnknownAccountFailure("198.51.100.77");
+    }
+
+    @Test
+    void unknownAccountFailureIsNoOpWhenDisabledOrBlankIp() {
+        props.enabled = false;
+        throttle = newService();
+        for (int i = 0; i < 20; i++) {
+            throttle.recordUnknownAccountFailure(IP); // 关闭开关：不抛错、不计数
+        }
+        assertEquals(0, rowCount());
+
+        props.enabled = true;
+        throttle = newService();
+        throttle.recordUnknownAccountFailure(null);
+        throttle.recordUnknownAccountFailure("   ");
+        for (int i = 0; i < 10; i++) throttle.recordUnknownAccountFailure(IP);
+        assertApiError(ErrorCode.LOGIN_IP_THROTTLED, () -> throttle.recordUnknownAccountFailure(IP));
+    }
+
     @Test
     void cooldownRejectedResendReleasesSharedHourQuota() {
         enterChallenge("rq0"); // 1 封，短窗口计数 1
