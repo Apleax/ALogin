@@ -32,6 +32,7 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
+import xyz.apleax.ALogin.Service.Account.VerifyCodeQuotaService;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.Remote.AccountService;
@@ -68,19 +69,22 @@ public class Account {
     private final PremiumAssertionService assertionService;
     private final PermissionService permissionService;
     private final LoginThrottleService loginThrottleService;
+    private final VerifyCodeQuotaService verifyCodeQuotaService;
 
     public Account(AccountService accountService,
                    @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                    @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
                    PremiumAssertionService assertionService,
                    PermissionService permissionService,
-                   LoginThrottleService loginThrottleService) {
+                   LoginThrottleService loginThrottleService,
+                   VerifyCodeQuotaService verifyCodeQuotaService) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.assertionService = assertionService;
         this.permissionService = permissionService;
         this.loginThrottleService = loginThrottleService;
+        this.verifyCodeQuotaService = verifyCodeQuotaService;
     }
 
     @SaIgnore
@@ -99,7 +103,10 @@ public class Account {
     public Result<Void> VerifyCode(@Validated VerifyCodeVO verifyCodeVO, Context context) {
         if (verifyCodeVO == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
         // 登录挑战态重发：未注册/不存在统一 401005（不发信、不新增枚举面），
-        // 其余准入（非挑战态/锁定/60s 冷却/日上限）由 LoginThrottleService 判定并抛错
+        // 其余准入（非挑战态/锁定/60s 冷却/日上限）由 LoginThrottleService 判定并抛错。
+        // B3-3：登录发信复用 VerifyCodeQuotaService 的 IP 短窗口配额（在 LoginThrottleService#tryClaimSend
+        // 真正发信前占用，自动发信同样受限）；登录的 30/IP/日与 10/账号/日仍由 LoginThrottleService 既有计数承担，
+        // 不在这里重复扣减（详见 VerifyCodeQuotaService 类注释与修复报告）。
         if (verifyCodeVO instanceof LoginVerifyCodeVO loginVerifyCodeVO) {
             String email = loginVerifyCodeVO.getEmail();
             String account = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
@@ -119,7 +126,16 @@ public class Account {
             verifyCodeKey = new VerifyCodeKey(resetPasswordVerifyCodeVO.getEmail(), VerifyCodeType.RESET_PASSWORD);
         }
         if (verifyCodeKey == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
-        accountService.verifyCode(verifyCodeKey);
+        // B3-3：Register/ResetPassword 先过统一发信配额（IP 短窗口/IP 日/邮箱日），再进入验证码服务；
+        // 未真正发信的分支（60s 冷却 429001、发送失败 503001 等异常）退还原预留，避免正常用户被误扣配额。
+        VerifyCodeQuotaService.SendTicket quotaTicket = verifyCodeQuotaService.reserve(
+                verifyCodeKey.type(), verifyCodeKey.email(), resolveClientIp(context), System.currentTimeMillis());
+        try {
+            accountService.verifyCode(verifyCodeKey);
+        } catch (RuntimeException e) {
+            verifyCodeQuotaService.refund(quotaTicket, System.currentTimeMillis());
+            throw e;
+        }
         return ApiResults.ok();
     }
 

@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import xyz.apleax.ALogin.BO.AccountBO;
 import xyz.apleax.ALogin.Config.LoginThrottleProperties;
+import xyz.apleax.ALogin.Config.VerifyCodeRateLimitProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.VerifyCodeType;
 import xyz.apleax.ALogin.Error.ApiException;
@@ -380,7 +381,8 @@ class AccountWriteFlowTest {
         Cache<String, IpThrottleState> ipThrottleCache = Caffeine.newBuilder().build();
         Cache<String, IpSendQuota> ipSendQuotaCache = Caffeine.newBuilder().build();
         return new LoginThrottleService(throttleService, properties, accountCache,
-                ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
+                ipThrottleCache, ipSendQuotaCache, verifyCodeCache,
+                new VerifyCodeQuotaService(new VerifyCodeRateLimitProperties()));
     }
 
     /**

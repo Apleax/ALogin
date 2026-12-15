@@ -20,6 +20,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import xyz.apleax.ALogin.Config.LoginThrottleProperties;
+import xyz.apleax.ALogin.Config.VerifyCodeRateLimitProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.Enum.VerifyCodeType;
@@ -80,6 +81,7 @@ class LoginThrottleServiceTest {
     private Cache<String, IpThrottleState> ipThrottleCache;
     private Cache<String, IpSendQuota> ipSendQuotaCache;
     private LoadingCache<VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
+    private VerifyCodeQuotaService verifyCodeQuotaService;
     private LoginThrottleService throttle;
 
     /**
@@ -126,6 +128,7 @@ class LoginThrottleServiceTest {
         ipSendQuotaCache = Caffeine.newBuilder().expireAfterWrite(Duration.ofHours(24)).build();
         verifyCodeCache = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(30))
                 .build(key -> new VerifyCodePOJO(RandomStringUtils.generateLowerUpper(4), null));
+        verifyCodeQuotaService = new VerifyCodeQuotaService(new VerifyCodeRateLimitProperties());
         throttle = newService();
     }
 
@@ -149,7 +152,7 @@ class LoginThrottleServiceTest {
         ILoginThrottleServiceImpl service = new ILoginThrottleServiceImpl();
         service.setBaseMapper(mapper);
         LoginThrottleService result = new LoginThrottleService(service, props, accountCache,
-                ipThrottleCache, ipSendQuotaCache, verifyCodeCache);
+                ipThrottleCache, ipSendQuotaCache, verifyCodeCache, verifyCodeQuotaService);
         result.setClock(now::get);
         result.setVerifyCodeSender((email, code) -> {
             mailCount.incrementAndGet();
@@ -547,6 +550,63 @@ class LoginThrottleServiceTest {
         assertEquals(Boolean.FALSE, dataOf(rejected).get("codeSent"));
         assertEquals(0L, longOf(dataOf(rejected).get("retryAfterSeconds")), "非挑战态没有冷却，剩余 0 秒");
         assertEquals(0, mailCount.get());
+    }
+
+    // ────────────── B3-3：三种 VerifyCode 类型共用的 IP 短窗口发信配额 ──────────────
+
+    @Test
+    void eleventhLoginMailFromSameIpIsBlockedBySharedHourQuota() {
+        // 10 个账号依次进入挑战态 = 同一 IP 自动发信 10 封，正好占满默认短窗口（10/h）
+        for (int i = 0; i < 10; i++) {
+            enterChallenge("hq" + i);
+        }
+        assertEquals(10, mailCount.get());
+
+        // 第 11 个账号：仍进入挑战态，但自动发信被短窗口拦截 → 401012 codeSent=false
+        fail("hq10");
+        fail("hq10");
+        ApiException challenge = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("hq10", LoginDevice.WEB, IP, AccountType.EMAIL));
+        Map<String, Object> data = dataOf(challenge);
+        assertEquals(Boolean.FALSE, data.get("codeSent"), "短窗口配额用尽后自动发信不得送出");
+        long retry = longOf(data.get("retryAfterSeconds"));
+        assertTrue(retry > 3_500 && retry <= 3_600, "短窗口剩余秒应在 (3500,3600]：" + retry);
+        assertTrue(row("hq10").getChallengeRequired(), "自动发信被拦截仍要进入挑战态");
+        assertEquals(0, row("hq10").getSendCount(), "被拦截的自动发信不得消耗账号日上限");
+        assertEquals(10, mailCount.get(), "第 11 封登录验证码不得发出");
+
+        // 显式重发同样被拦截 → 429003（data.retryAfterSeconds，不能是毫秒）
+        ApiException explicit = assertApiError(ErrorCode.LOGIN_IP_THROTTLED,
+                () -> throttle.issueChallenge("hq10", "hq10@example.com", IP));
+        assertEquals(3_600L, longOf(dataOf(explicit).get("retryAfterSeconds")));
+
+        // 短窗口过期后恢复
+        now.addAndGet(minutes(60) + 1);
+        assertTrue(throttle.issueChallenge("hq10", "hq10@example.com", IP));
+        assertEquals(11, mailCount.get());
+    }
+
+    @Test
+    void cooldownRejectedResendReleasesSharedHourQuota() {
+        enterChallenge("rq0"); // 1 封，短窗口计数 1
+        for (int i = 0; i < 9; i++) {
+            assertApiError(ErrorCode.VERIFY_CODE_FREQUENT,
+                    () -> throttle.issueChallenge("rq0", "rq0@example.com", IP));
+        }
+        assertEquals(1, mailCount.get(), "60s 冷却拒绝不得发信");
+
+        // 若 9 次 429001 各占 1 个短窗口名额，下面第 9 个新账号就会被拦；实测应能再发 9 封
+        for (int i = 0; i < 9; i++) {
+            enterChallenge("rq" + (i + 1));
+        }
+        assertEquals(10, mailCount.get(), "429001 拒绝必须退还短窗口配额");
+
+        fail("rq10");
+        fail("rq10");
+        ApiException blocked = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.recordPasswordFailure("rq10", LoginDevice.WEB, IP, AccountType.EMAIL));
+        assertEquals(Boolean.FALSE, dataOf(blocked).get("codeSent"));
+        assertEquals(10, mailCount.get());
     }
 
     // ────────────────────── §5.3 重发入口：锁定优先于挑战态 ──────────────────────

@@ -148,6 +148,20 @@ LoginThrottle:
   # IP 冷却时长（分钟）
   ip-cooldown-minutes: 5
 
+# 验证码发信配额（B3-3）：Register / ResetPassword / Login 三种 VerifyCode 统一按来源维度限速。
+# 超限返回 429003（data.retryAfterSeconds）；per-(email,type) 的 60s 冷却仍返回 429001（语义不变）。
+VerifyCodeRateLimit:
+  # 每个 IP 在 window-minutes 窗口内的发信上限（三种类型合计，含登录挑战的自动发信与重发）
+  per-ip-hour: 10
+  # 每个 IP 每天（24h 窗口）的发信上限。适用于 Register/ResetPassword；
+  # Login 的日上限沿用 LoginThrottle.daily-limit-per-ip（30/IP/日），避免同一次发信被两套计数重复扣减
+  per-ip-day: 30
+  # 每个邮箱每天（24h 窗口）的发信上限。适用于 Register/ResetPassword；
+  # Login 的每账号日上限沿用 LoginThrottle.daily-limit-per-account（10/账号/日，账号与邮箱一一对应）
+  per-email-day: 10
+  # 短窗口时长（分钟），即 per-ip-hour 的统计窗口
+  window-minutes: 60
+
 # 玩家头像兜底配置（接口 GET /api/web/user/Avatar）
 # 头像本身由 skin 表的玩家皮肤现场渲染，这里只决定"取不到皮肤时返回什么"
 Avatar:
