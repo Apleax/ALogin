@@ -51,6 +51,12 @@ sa-token:
   # 为空即不设置Cookie域
   cookie:
     domain: "example.com"
+    # 会话 Cookie 安全属性（B2-2）：
+    # http-only 禁止 JS 读取 AToken；same-site=Lax 阻断跨站子请求/跨站 POST 携带会话
+    # secure 仅允许 HTTPS 传输；生产必须为 true（HTTP 部署会导致浏览器不回传 Cookie）
+    http-only: true
+    secure: true
+    same-site: Lax
 
 # 邮箱配置块
 EmailConfig:
