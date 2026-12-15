@@ -204,8 +204,12 @@ public class Account {
         return LoginDevice.WEB;
     }
 
-    @Mapping(path = "/Logout", method = {MethodType.GET, MethodType.POST},
-            name = "登出", description = "登出接口")
+    /**
+     * 登出（B2-3 / R-02）：只允许 POST。SameSite=Lax 不会阻止跨站顶层 GET 带 Cookie，
+     * 因此 GET 一旦有副作用就能被任意外部页面用导航/图片触发登出；改为 POST-only 后跨站 GET 命中路由返回 405。
+     */
+    @Mapping(path = "/Logout", method = MethodType.POST,
+            name = "登出", description = "登出接口（仅 POST；GET 返回 405）")
     public Result<Void> Logout() {
         accountService.logout(null);
         return ApiResults.ok();
