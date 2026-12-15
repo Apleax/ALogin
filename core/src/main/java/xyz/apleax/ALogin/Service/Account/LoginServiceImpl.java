@@ -55,6 +55,8 @@ public class LoginServiceImpl {
 
     private final LoginThrottleService throttle;
 
+    private final PepperUpgradeWriter pepperUpgradeWriter;
+
     public LoginServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
@@ -63,7 +65,8 @@ public class LoginServiceImpl {
             EncryptorSelector selector,
             PepperService pepper,
             Argon2Gate argon2Gate,
-            LoginThrottleService throttle) {
+            LoginThrottleService throttle,
+            PepperUpgradeWriter pepperUpgradeWriter) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
@@ -72,6 +75,7 @@ public class LoginServiceImpl {
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
         this.throttle = throttle;
+        this.pepperUpgradeWriter = pepperUpgradeWriter;
     }
 
     /**
@@ -141,6 +145,8 @@ public class LoginServiceImpl {
 
         // ===== 登录限流状态机（规格 §3.1）：验证码 → 准入 → 验密 → 失败计数/成功清零 =====
         // 会话复用快捷分支在上面已 return，按规格不触发限流与 pepper 校验。
+        // 红队 A#6：IP 冷却检查必须放在验证码校验之前，否则"码是对的但 IP 冷却 429003"会把码消费掉。
+        throttle.assertIpNotCooling(realIp);
         String verifyCode = loginBO.getVerify_code();
         if (verifyCode != null && !verifyCode.isBlank()) {
             // 非挑战态由限流服务忽略；挑战态下码错/过期抛 404003（不计入锁定）
@@ -185,8 +191,9 @@ public class LoginServiceImpl {
         // 密码正确：先删除限流行（清零窗口计数/挑战态/锁定，规格 §3.1），再做 best-effort 的 pepper 升级
         throttle.recordSuccess(account);
 
-        // 密码正确：pepper/算法懒升级（best-effort，写库失败允许登录、下次重试）
-        upgradePepperIfNeeded(account, rawPassword, pepperVersion, storedAlgorithm);
+        // 密码正确：pepper/算法懒升级（best-effort，写库失败允许登录、下次重试；
+        // 红队 A#1：升级用 CAS 守卫，登录期间密码被重置时放弃升级、保留新密码）
+        upgradePepperIfNeeded(account, rawPassword, storedPassword, storedSalt, pepperVersion, storedAlgorithm);
 
         if (device == LoginDevice.BEDROCK) {
             // 基岩版这次请求由 Geyser 扩展代发（device 只有在 X-ALogin-Key 校验通过时才会是 BEDROCK），
@@ -226,12 +233,13 @@ public class LoginServiceImpl {
 
     /**
      * 密码正确后的 pepper 懒升级（规格 §3.5 / §8.2#2/#4）：旧哈希（无 pepper、版本落后、非 ARGON2）
-     * 用 current secret 重算，单条 UPDATE 写 password/salt/algorithm/pepper_version 并失效 AccountCache。
+     * 用 current secret 重算，经 {@link PepperUpgradeWriter} 的 CAS 守卫回写（红队 A#1）。
      * <p>
      * 写库失败只 WARN，本次登录照常放行，下次登录重试；升级的第二次哈希重新获取闸门许可（不嵌套）。
+     * 若 CAS 0 行（登录期间密码已被 {@code ResetPassword} 修改），放弃升级并保留新密码，登录继续成功。
      */
-    private void upgradePepperIfNeeded(String account, String rawPassword, Integer pepperVersion,
-                                       String storedAlgorithm) {
+    private void upgradePepperIfNeeded(String account, String rawPassword, String expectedPassword,
+                                       String expectedSalt, Integer pepperVersion, String storedAlgorithm) {
         if (!pepper.enabled()) return;
         int currentVersion = pepper.current();
         if (pepperVersion != null && pepperVersion == currentVersion
@@ -262,22 +270,17 @@ public class LoginServiceImpl {
             log.warn("pepper 升级重哈希失败，本次跳过升级，account={}: {}", account, e.toString());
             return;
         }
+        boolean upgraded;
         try {
-            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                    .set(AccountPO::getPassword, newHash)
-                    .set(AccountPO::getSalt, newSalt)
-                    .set(AccountPO::getAlgorithm, ALGORITHM_ARGON2)
-                    .set(AccountPO::getPepperVersion, currentVersion)
-                    .eq(AccountPO::getAccount, account));
-            if (!updated) {
-                log.warn("pepper 升级写库未命中账号，account={}", account);
-                return;
-            }
-            // 所有设备分支（含 BEDROCK）与游戏指令共用同一 AccountCache：升级后必须失效，避免下一次登录读到旧哈希
-            accountCache.invalidate(account);
-            log.info("账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
+            // CAS：WHERE account=? AND password=? AND salt=? AND pepper_version [IS NULL|=?]
+            upgraded = pepperUpgradeWriter.casUpgrade(account, expectedPassword, expectedSalt, pepperVersion,
+                    newHash, newSalt, ALGORITHM_ARGON2, currentVersion);
         } catch (RuntimeException e) {
             log.warn("pepper 升级写库失败，本次仍允许登录（下次登录重试），account={}: {}", account, e.toString());
+            return;
+        }
+        if (upgraded) {
+            log.info("账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
         }
     }
 

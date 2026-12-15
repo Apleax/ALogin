@@ -19,8 +19,10 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.LibreLoginPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
+import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Mapper.LibreLoginMapper;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
 
@@ -33,7 +35,8 @@ import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.UUID;
 
-import static xyz.apleax.ALogin.Util.VerifyCodeUtil.checkVerifyCode;
+import static xyz.apleax.ALogin.Util.VerifyCodeUtil.consumeVerifyCode;
+import static xyz.apleax.ALogin.Util.VerifyCodeUtil.validateVerifyCode;
 
 /**
  * 注册服务
@@ -46,6 +49,7 @@ import static xyz.apleax.ALogin.Util.VerifyCodeUtil.checkVerifyCode;
 @DamiTopic("account")
 public class RegisterServiceImpl {
     private static final int ACCOUNT_GEN_MAX_ATTEMPTS = 20;
+    private static final String ALGORITHM_ARGON2 = "ARGON2";
     private static final DateTimeFormatter JOINED_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.SSS][.S]");
 
@@ -53,22 +57,28 @@ public class RegisterServiceImpl {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
+    private final EncryptorSelector selector;
     private final LibreLoginMapper libreLoginMapper;
     private final PepperService pepper;
     private final Argon2Gate argon2Gate;
+    private final LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
 
     public RegisterServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
+            @Inject("VerifyCode") LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
+            EncryptorSelector selector,
             @Ds("DataBase") LibreLoginMapper libreLoginMapper,
             PepperService pepper,
             Argon2Gate argon2Gate) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
+        this.verifyCodeCache = verifyCodeCache;
         this.encryptor = encryptor;
+        this.selector = selector;
         this.libreLoginMapper = libreLoginMapper;
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
@@ -76,6 +86,10 @@ public class RegisterServiceImpl {
 
     /**
      * 注册：注册成功后返回账号
+     * <p>
+     * 红队 A#6（验证码两阶段）与 A#9（注册事务跨 Argon2）修复后的顺序：
+     * 入参校验 → 验证码<b>只校验不消费</b> → pepper secret → Argon2（含闸门等待，此时尚未访问数据库）
+     * → 查重/LibreLogin（事务从这里开始持有连接）→ 验证码<b>原子消费</b> → save。
      *
      * @param accountBO   账号信息
      * @param verify_code 验证码
@@ -91,11 +105,13 @@ public class RegisterServiceImpl {
         if (accountBO.getPassword() == null || accountBO.getPassword().isEmpty())
             throw ApiException.of(ErrorCode.PASSWORD_EMPTY);
 
-        if (checkVerifyCode(new VerifyCodeKey(email, VerifyCodeType.REGISTER), verify_code))
+        VerifyCodeKey verifyCodeKey = new VerifyCodeKey(email, VerifyCodeType.REGISTER);
+        // 两阶段消费第 1 步：只校验不消费（红队 A#6）——后续 429004/DB 冲突等失败不应把码吃掉
+        if (validateVerifyCode(verifyCodeCache, verifyCodeKey, verify_code))
             throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
 
-        String existing = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
-        if (existing != null) throw ApiException.of(ErrorCode.EMAIL_TAKEN);
+        // 红队 A#7：pepper 启用时新密码必须用 Argon2（带 secret），不能沿用配置里的 SHA 系默认算法
+        PasswordEncryptor hasher = selectHasher();
 
         // 新账号若启用 pepper：用 current secret 计算哈希并记录版本；关闭时保持 pepper_version=NULL
         int pepperVersion = -1;
@@ -111,9 +127,33 @@ public class RegisterServiceImpl {
             }
         }
 
-        if (!populateAccount(accountBO, pepperSecret)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
+        // 红队 A#9：Argon2（闸门排队最长 5s + 哈希约 300ms）必须在首次 DB 访问之前完成，
+        // 否则 @Transaction 会从第一次查库起把连接持有到哈希结束。
+        // 残留窗口：pepper.current()/secret() 在 180 天清理到期时会内部查一次 COUNT（见 PepperService），
+        // 属低频管理动作，无法完全排除（已在交付报告标注）。
+        String salt = RandomStringUtils.generateLowerUpper(32);
+        String rawPassword = accountBO.getPassword();
+        byte[] hashSecret = pepperSecret;
+        String hashed = hashSecret == null
+                ? argon2Gate.call(() -> hasher.encrypt(rawPassword, salt))
+                : argon2Gate.call(() -> hasher.encrypt(rawPassword, salt, hashSecret));
+        accountBO.setPassword(hashed);
+        accountBO.setSalt(salt);
+        accountBO.setAlgorithm(hasher.algorithmName());
+
+        // ===== 以下才开始访问数据库（事务连接从第一次查库起持有） =====
+        String existing = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
+        if (existing != null) throw ApiException.of(ErrorCode.EMAIL_TAKEN);
+
+        if (!populateIdentity(accountBO)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
         AccountPO accountPO = BOtoPOConvert.INSTANCE.registerBOToAccountPO(accountBO);
         if (pepperVersion > 0) accountPO.setPepperVersion(pepperVersion);
+
+        // 两阶段消费第 2 步：所有易失败步骤已过，save 前原子消费；并发双花/已用 → 404003 且不落库
+        if (!consumeVerifyCode(verifyCodeCache, verifyCodeKey, verify_code)) {
+            log.warn("注册验证码在提交前已被消费（并发或重复使用），email={}", email);
+            throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
+        }
 
         try {
             if (!accountService.save(accountPO)) {
@@ -138,14 +178,29 @@ public class RegisterServiceImpl {
     }
 
     /**
-     * 组装账号数据：生成唯一 account、从 LibreLogin 迁移历史数据、加密密码。
+     * 红队 A#7：pepper 启用时新密码哈希固定使用 Argon2（三参会真正套用 secret）；
+     * 未注册 Argon2 时按现有 {@code ALGORITHM_UNAVAILABLE} 语义失败，避免写出
+     * “algorithm=SHA256 但 pepper_version=current” 的无效组合。
+     */
+    private PasswordEncryptor selectHasher() {
+        if (!pepper.enabled()) return encryptor;
+        PasswordEncryptor argon2 = selector.select(ALGORITHM_ARGON2);
+        if (argon2 == null) {
+            log.error("pepper 已启用但 Argon2 加密器未注册，拒绝写入新密码哈希");
+            throw ApiException.of(ErrorCode.ALGORITHM_UNAVAILABLE);
+        }
+        return argon2;
+    }
+
+    /**
+     * 生成唯一 account，并从 LibreLogin 迁移历史数据（会访问数据库）。
      * LibreLogin 表在全新部署中不存在，迁移失败不阻断注册。
+     * <p>
+     * 密码哈希已由 {@link #register(AccountBO, String, String)} 在本方法之前完成（红队 A#9）。
      *
-     * @param accountBO    账号信息
-     * @param pepperSecret pepper 密钥（null=本次不写 pepper）
      * @return 是否成功
      */
-    private boolean populateAccount(AccountBO accountBO, byte[] pepperSecret) {
+    private boolean populateIdentity(AccountBO accountBO) {
         String account = generateUniqueAccount();
         if (account == null) {
             log.warn("生成唯一账号失败，重试 {} 次后放弃", ACCOUNT_GEN_MAX_ATTEMPTS);
@@ -177,17 +232,6 @@ public class RegisterServiceImpl {
             accountBO.setMcUuid(UUID.nameUUIDFromBytes(("Account:" + account)
                     .getBytes(StandardCharsets.UTF_8)));
         }
-
-        // 加密密码（Argon2 调用统一走并发闸门）
-        String salt = RandomStringUtils.generateLowerUpper(32);
-        String rawPassword = accountBO.getPassword();
-        byte[] hashSecret = pepperSecret;
-        String hashed = hashSecret == null
-                ? argon2Gate.call(() -> encryptor.encrypt(rawPassword, salt))
-                : argon2Gate.call(() -> encryptor.encrypt(rawPassword, salt, hashSecret));
-        accountBO.setPassword(hashed);
-        accountBO.setSalt(salt);
-        accountBO.setAlgorithm(encryptor.algorithmName());
         return true;
     }
 

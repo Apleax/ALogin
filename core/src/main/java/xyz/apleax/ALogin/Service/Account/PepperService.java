@@ -303,14 +303,22 @@ public class PepperService implements LifecycleBean {
     }
 
     /**
-     * 30 天轮换 + 180 天保留清理：先轮换再清理，成功后一次性原子写回
+     * 30 天轮换 + 180 天保留清理（红队 A#3）：「读文件 → 校验 → 判定 → 写回」整体在同目录文件锁内完成
+     * （多实例串行，避免重复轮换/互相覆盖），并始终把锁内读到的最新合法状态刷新进内存 {@code data}
+     * （外部恢复/其他实例写入后，本实例下一次检查即可看到）。
      */
     private void rotateAndPrune(long now) throws IOException {
+        withFileLock(() -> rotateAndPruneLocked(now));
+    }
+
+    private void rotateAndPruneLocked(long now) throws IOException {
         PepperFile latest = readFileOrNull();
         if (latest == null) {
             log.error("pepper 文件 {} 在运行期丢失，继续使用内存中的 current={}", file, data.current());
             return;
         }
+        // 无论本次是否需要轮换/清理，都先把锁内读到的最新合法状态刷新进内存（红队 A#3）
+        data = latest;
         PepperFile.PepperVersion currentVersion = latest.versions().get(latest.current());
         Map<Integer, PepperFile.PepperVersion> next = new TreeMap<>(latest.versions());
         int current = latest.current();

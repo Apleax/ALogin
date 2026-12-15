@@ -33,6 +33,7 @@ import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.PepperService;
+import xyz.apleax.ALogin.Service.Account.PepperUpgradeWriter;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
@@ -75,6 +76,7 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final PepperService pepper;
     private final Argon2Gate argon2Gate;
     private final LoginThrottleService throttle;
+    private final PepperUpgradeWriter pepperUpgradeWriter;
 
     public LoginCommand(@Ds("DataBase") IAccountService accountService,
                         @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
@@ -84,6 +86,7 @@ public class LoginCommand extends Command implements LifecycleBean {
                         PepperService pepper,
                         Argon2Gate argon2Gate,
                         LoginThrottleService throttle,
+                        PepperUpgradeWriter pepperUpgradeWriter,
                         PremiumAssertionService assertionService,
                         PermissionService permissionService) {
         super("login", "l");
@@ -96,6 +99,7 @@ public class LoginCommand extends Command implements LifecycleBean {
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
         this.throttle = throttle;
+        this.pepperUpgradeWriter = pepperUpgradeWriter;
 
         setDefaultExecutor((sender, _) -> sender.sendMessage("用法: /l <邮箱> <密码>"));
 
@@ -218,8 +222,9 @@ public class LoginCommand extends Command implements LifecycleBean {
             return;
         }
 
-        // 密码正确：pepper 懒升级（与网页登录同一规则，写库失败只 WARN）
-        upgradePepperIfNeeded(account, passwordStr, pepperVersion, storedAlgorithm);
+        // 密码正确：pepper 懒升级（与网页登录同一规则：CAS 守卫 + 写库失败只 WARN）
+        upgradePepperIfNeeded(account, passwordStr, accountPO.getPassword(), accountPO.getSalt(),
+                pepperVersion, storedAlgorithm);
 
         SaTokenContextMockUtil.setMockContext();
         try {
@@ -251,14 +256,14 @@ public class LoginCommand extends Command implements LifecycleBean {
     }
 
     /**
-     * 游戏端 pepper 懒升级（T4）：与网页登录同一规则——旧哈希用 current secret 重算，单条 UPDATE 写
-     * password/salt/algorithm/pepper_version 并失效 AccountCache；写库失败只 WARN，本次登录照常。
+     * 游戏端 pepper 懒升级（T4）：与网页登录同一规则——旧哈希用 current secret 重算，经
+     * {@link PepperUpgradeWriter} 的 CAS 守卫回写（红队 A#1）并失效 AccountCache；写库失败只 WARN。
      * <p>
      * 限流状态机在 {@link #doLogin(Player, String, String)} 里先于本方法执行；升级的第二次哈希重新获取
-     * Argon2 闸门许可（不嵌套）。
+     * Argon2 闸门许可（不嵌套）。若 CAS 0 行（登录期间密码已被重置），放弃升级并保留新密码。
      */
-    private void upgradePepperIfNeeded(String account, String passwordStr, Integer pepperVersion,
-                                       String storedAlgorithm) {
+    private void upgradePepperIfNeeded(String account, String passwordStr, String expectedPassword,
+                                       String expectedSalt, Integer pepperVersion, String storedAlgorithm) {
         if (!pepper.enabled()) return;
         int currentVersion = pepper.current();
         if (pepperVersion != null && pepperVersion == currentVersion
@@ -289,21 +294,17 @@ public class LoginCommand extends Command implements LifecycleBean {
             log.warn("游戏端 pepper 升级重哈希失败，本次跳过升级，account={}: {}", account, e.toString());
             return;
         }
+        boolean upgraded;
         try {
-            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                    .set(AccountPO::getPassword, newHash)
-                    .set(AccountPO::getSalt, newSalt)
-                    .set(AccountPO::getAlgorithm, "ARGON2")
-                    .set(AccountPO::getPepperVersion, currentVersion)
-                    .eq(AccountPO::getAccount, account));
-            if (!updated) {
-                log.warn("游戏端 pepper 升级写库未命中账号，account={}", account);
-                return;
-            }
-            accountCache.invalidate(account);
-            log.info("游戏端账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
+            // CAS：WHERE account=? AND password=? AND salt=? AND pepper_version [IS NULL|=?]
+            upgraded = pepperUpgradeWriter.casUpgrade(account, expectedPassword, expectedSalt, pepperVersion,
+                    newHash, newSalt, "ARGON2", currentVersion);
         } catch (RuntimeException e) {
             log.warn("游戏端 pepper 升级写库失败，本次仍允许登录（下次登录重试），account={}: {}", account, e.toString());
+            return;
+        }
+        if (upgraded) {
+            log.info("游戏端账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
         }
     }
 

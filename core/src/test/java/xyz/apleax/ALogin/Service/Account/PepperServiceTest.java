@@ -13,13 +13,22 @@ import org.slf4j.LoggerFactory;
 import xyz.apleax.ALogin.POJO.PepperFile;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -304,6 +313,67 @@ class PepperServiceTest {
             pepperLogger.detachAppender(appender);
             Files.setAttribute(file, "dos:readonly", false);
         }
+    }
+
+    // ===== 红队 A#3：文件锁内轮换 + 外部变更刷新内存 =====
+
+    @Test
+    void refreshesInMemoryStateFromExternalFileChange() throws Exception {
+        writeFile(1, Map.of(1, version(SECRET_A, now())));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+        service.start(); // 启动检查：current 新鲜，不轮换
+        assertEquals(1, service.current());
+
+        // 外部（另一个实例 / 人工恢复）直接把文件改成 current=2 —— 不经本实例写
+        writeFile(2, Map.of(1, version(SECRET_A, now()), 2, version(SECRET_B, now())));
+        resetRotationCheckClock(service);
+
+        assertEquals(2, service.current(), "锁内读到合法 latest 后必须刷新内存 data，不能继续用旧 current");
+        assertTrue(service.isKnown(2));
+        assertArrayEquals(hexToBytes(SECRET_B), service.secret(2));
+    }
+
+    @Test
+    void concurrentRotationChecksRotateOnlyOnce() throws Exception {
+        long old = now() - Duration.ofDays(31).toMillis();
+        writeFile(1, Map.of(1, version(SECRET_A, old)));
+        PepperService service = new PepperService(true, file, new CountingCounter(0));
+
+        int threads = 10;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Integer>> results = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                results.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return service.current();
+                }));
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            for (Future<Integer> result : results) {
+                assertEquals(2, result.get(10, TimeUnit.SECONDS),
+                        "并发检查只能轮换一次，所有线程都必须看到新 current=2");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        PepperFile persisted = readPersisted();
+        assertEquals(2, persisted.current());
+        assertEquals(Set.of(1, 2), persisted.versions().keySet(), "只能新增一个版本（不得重复轮换/重复版本号）");
+    }
+
+    /**
+     * 把 60 秒轮换检查节流清零（模拟"距上次检查已超过 60s"），避免测试等待
+     */
+    private static void resetRotationCheckClock(PepperService service) throws Exception {
+        Field field = PepperService.class.getDeclaredField("lastCheckAt");
+        field.setAccessible(true);
+        field.setLong(service, 0L);
     }
 
     // ===== 工具 =====
