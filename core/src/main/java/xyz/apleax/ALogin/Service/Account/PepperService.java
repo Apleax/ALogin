@@ -283,7 +283,15 @@ public class PepperService implements LifecycleBean {
     }
 
     /**
-     * 读取路径上的轮换/清理检查：最多 60 秒一次
+     * 读取路径上的轮换/清理检查：最多 60 秒一次。
+     * <p>
+     * 并发约定：{@code lastCheckAt} 是其他读者 fast path 的节流依据，必须在
+     * {@code rotateAndPrune} 完成（成功刷新 {@code data}，或失败保持旧状态）之后才推进。
+     * 基线实现曾在拿锁后、轮换完成前就写入 {@code lastCheckAt = now}，导致并发读者在 fast path
+     * 看到"刚检查过"而直接 {@code return data.current()}，此时 {@code data} 仍是轮换前的旧版本
+     * （PepperServiceTest.concurrentRotationChecksRotateOnlyOnce 读到 1）。把推进节流时间放到
+     * finally 后，轮换期间的并发读者会进入 {@code lock} 等待，拿到锁后要么命中节流返回已刷新状态，
+     * 要么由自己完成轮换，不再可能读到一次"已检查但未生效"的中间状态。
      */
     private void maybeRotateAndPrune() {
         if (!enabled) return;
@@ -292,12 +300,14 @@ public class PepperService implements LifecycleBean {
         synchronized (lock) {
             now = System.currentTimeMillis();
             if (now - lastCheckAt < ROTATION_CHECK_INTERVAL_MS) return;
-            lastCheckAt = now;
             try {
                 rotateAndPrune(now);
             } catch (Exception e) {
                 // 写失败/读失败都继续用旧 current，下次重试（规格 §3.5）
                 log.error("pepper 轮换/清理失败，继续使用当前版本 {}（下次重试）：{}", data.current(), e.toString());
+            } finally {
+                // 成功时 data 已在 rotateAndPrune 内刷新完毕；失败时同样推进节流（保留原 60s 重试语义）
+                lastCheckAt = now;
             }
         }
     }

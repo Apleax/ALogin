@@ -367,6 +367,55 @@ class PepperServiceTest {
         assertEquals(Set.of(1, 2), persisted.versions().keySet(), "只能新增一个版本（不得重复轮换/重复版本号）");
     }
 
+    @Test
+    void concurrentReaderWaitsForInFlightRotationInsteadOfReturningOldCurrent() throws Exception {
+        // 当前版本满 30 天触发轮换，同时存在超过 180 天的旧版本触发保留清理。
+        // 在锁内的保留清理账号计数处用闩锁卡住轮换，确定性地制造"检查已开始、data 尚未刷新"的窗口：
+        // 旧实现此时已推进 lastCheckAt，并发读者会走 fast path 直接读到轮换前的 current=2；
+        // 修复后读者必须进锁等待，轮换完成后拿到 current=3。
+        long old = now() - Duration.ofDays(31).toMillis();
+        long expired = now() - Duration.ofDays(181).toMillis();
+        writeFile(2, Map.of(1, version(SECRET_A, expired), 2, version(SECRET_B, old)));
+        CountDownLatch rotationInProgress = new CountDownLatch(1);
+        CountDownLatch allowRotationToFinish = new CountDownLatch(1);
+        PepperService.AccountCounter blockingCounter = new PepperService.AccountCounter() {
+            @Override
+            public long countAll() {
+                return 0;
+            }
+
+            @Override
+            public long countByVersion(int version) {
+                rotationInProgress.countDown();
+                try {
+                    allowRotationToFinish.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return 0;
+            }
+        };
+        PepperService service = new PepperService(true, file, blockingCounter);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> rotation = pool.submit(service::start);
+            assertTrue(rotationInProgress.await(5, TimeUnit.SECONDS),
+                    "轮换检查必须已进入锁内的保留清理账号计数（轮换尚未落盘）");
+            Future<Integer> reader = pool.submit(service::current);
+            allowRotationToFinish.countDown();
+            assertEquals(3, reader.get(10, TimeUnit.SECONDS),
+                    "轮换进行中到达的读者必须等待轮换完成并看到新 current=3，不能返回旧 current=2");
+            rotation.get(10, TimeUnit.SECONDS);
+        } finally {
+            allowRotationToFinish.countDown();
+            pool.shutdownNow();
+        }
+        assertEquals(3, service.current());
+        PepperFile persisted = readPersisted();
+        assertEquals(3, persisted.current());
+        assertEquals(Set.of(2, 3), persisted.versions().keySet(), "轮换新增 3，超 180 天的旧版本 1 被清理");
+    }
+
     /**
      * 把 60 秒轮换检查节流清零（模拟"距上次检查已超过 60s"），避免测试等待
      */
