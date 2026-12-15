@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -282,6 +283,53 @@ class AccountWriteFlowTest {
                 () -> service.resetPassword("reset3@test.local", "Cd4y", "NewPass!777"));
         assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode());
         assertEquals("oldHash", db.selectByEmail("reset3@test.local").getPassword(), "码已消费时不得改密码");
+    }
+
+    // ===== B3-1 / R-03：重置密码不再枚举注册邮箱 =====
+
+    @Test
+    void resetUnknownEmailWithWrongCodeReturnsVerifyCodeInvalid() {
+        disabledPepper();
+        ResetPasswordServiceImpl service = resetService(new Argon2Encryptor());
+
+        ApiException error = assertThrows(ApiException.class,
+                () -> service.resetPassword("ghost1@test.local", "Ab3x", "NewPass!777"));
+
+        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(), "未知邮箱必须与验证码错误一致（404003）");
+        assertNotEquals(ErrorCode.EMAIL_NOT_REGISTERED, error.errorCode(), "不得再返回 404001 该邮箱未注册");
+    }
+
+    @Test
+    void resetUnknownEmailWithValidCachedCodeStillReturnsVerifyCodeInvalid() {
+        disabledPepper();
+        ResetPasswordServiceImpl service = resetService(new Argon2Encryptor());
+        String email = "ghost2@test.local";
+        // 模拟"验证码有效但账号不存在"（例如账号在验证码校验期间被并发删除）：走到 update 0 行分支
+        putCode(resetKey(email), "Cd4y");
+
+        ApiException error = assertThrows(ApiException.class,
+                () -> service.resetPassword(email, "Cd4y", "NewPass!777"));
+
+        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(), "update 0 行也必须按 404003 统一返回");
+        assertNotEquals(ErrorCode.EMAIL_NOT_REGISTERED, error.errorCode(), "不得再返回 404001 该邮箱未注册");
+        assertNull(verifyCodeCache.getIfPresent(resetKey(email)), "验证码按两阶段语义已被消费");
+    }
+
+    @Test
+    void resetRegisteredAndUnknownEmailsWithWrongCodeReturnSameError() {
+        disabledPepper();
+        insertAccount("10000004", "reset4@test.local", "oldHash", "oldSalt", "SHA256");
+        ResetPasswordServiceImpl service = resetService(new Argon2Encryptor());
+
+        ApiException registered = assertThrows(ApiException.class,
+                () -> service.resetPassword("reset4@test.local", "Wrong", "NewPass!777"));
+        ApiException unknown = assertThrows(ApiException.class,
+                () -> service.resetPassword("ghost3@test.local", "Wrong", "NewPass!777"));
+
+        assertEquals(ErrorCode.VERIFY_CODE_INVALID, registered.errorCode());
+        assertEquals(registered.errorCode(), unknown.errorCode(), "已注册错码与未知邮箱必须同错误码");
+        assertEquals(registered.description(), unknown.description(), "两者文案必须一致");
+        assertEquals("oldHash", db.selectByEmail("reset4@test.local").getPassword(), "错码不得改密码");
     }
 
     // ===== 夹具 =====

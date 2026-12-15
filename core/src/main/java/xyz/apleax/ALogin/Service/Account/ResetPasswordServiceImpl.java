@@ -133,8 +133,11 @@ public class ResetPasswordServiceImpl {
         }
         boolean updated = accountService.update(updateWrapper);
         if (!updated) {
-            log.warn("重置密码失败：邮箱未注册，email={}", email);
-            throw ApiException.of(ErrorCode.EMAIL_NOT_REGISTERED);
+            // B3-1 / R-03：邮箱不存在（或验证码校验期间账号被并发删除）时，对外必须与"验证码错误"一致
+            // （404003），不能再返回 404001「该邮箱未注册」——否则会重新打开注册状态枚举面。
+            // 内部保留日志，便于排查"验证码有效但账号已不存在"的竞态。
+            log.warn("重置密码失败：邮箱未注册或账号已被删除，按验证码错误统一返回，email={}", email);
+            throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
         }
         log.info("重置密码成功：email={}, algorithm={}", email, algorithm);
 
