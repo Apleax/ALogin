@@ -329,8 +329,6 @@ public class PremiumServiceImpl implements LifecycleBean {
         if (accountPO == null) throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
         if (!userConfigService.isAutoLoginEnabled(account, BindType.JAVA))
             throw ApiException.of(ErrorCode.AUTO_LOGIN_DISABLED);
-        log.info("正版自动登录，account={}, premiumUuid={}, name={}, ip={}",
-                account, profile.uuid(), profile.name(), realIp);
         return completeLogin(account, accountPO, realIp, token, profile);
     }
 
@@ -359,7 +357,6 @@ public class PremiumServiceImpl implements LifecycleBean {
             GameATokenPolicy.login(account);
             StpUtil.getTokenSession().set("loginMethod", AccountType.PREMIUM_UUID.getKey());
             Dami.bus().send("LoginEvent", loginEventPayload(account, token, StpUtil.getTokenValue()));
-            log.info("正版登录成功，account={}, premiumUuid={}, name={}", account, profile.uuid(), profile.name());
             return profile;
         } finally {
             SaTokenContextMockUtil.clearContext();

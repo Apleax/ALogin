@@ -59,6 +59,15 @@ public class App {
             Solon.cfg().loadAdd(configPath);
             Solon.cfg().loadAdd(permissionPath);
 
+            // OPS-01：MineSkin API key 未配置（null/空串/纯空白）时在启动阶段安全停止：
+            // 不监听、不匿名外呼、不落库；只打印固定文案，不打印 key 值。
+            String mineskinApiKey = Solon.cfg().get("minestom.mineskin-api-key");
+            if (mineskinApiKey == null || mineskinApiKey.trim().isEmpty()) {
+                log.error("minestom.mineskin-api-key 未配置，服务停止");
+                Solon.stop();
+                return;
+            }
+
             String cross = Solon.cfg().get("cross.allow-origin", "*");
             boolean hstsEnabled = Solon.cfg().getBool("Security.headers.hsts-enabled", false);
             // 安全头过滤器放最外层（index -1000，低于 AppFitter 默认的 0），保证所有响应（含 4xx/5xx 信封与 OPTIONS）都带头

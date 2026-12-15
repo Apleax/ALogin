@@ -77,7 +77,6 @@ public class BedrockServiceImpl {
         // B5 DES-01：基岩合并到 game 键（Java/基岩同 game 互顶），并走统一的 game 键 AToken TTL 策略
         GameATokenPolicy.login(account);
         StpUtil.getTokenSession().set("loginMethod", AccountType.BEDROCK_XUID.getKey());
-        log.info("基岩版免密登录，account={}, xuid={}, name={}", account, xuid, name);
         return StpUtil.getTokenInfo().getTokenValue();
     }
 
