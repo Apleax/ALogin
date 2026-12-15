@@ -376,6 +376,8 @@ public class PremiumServiceImpl implements LifecycleBean {
         // 本次登录的账号↔正版绑定已经生效（账号就是按 premium_uuid 查出来的），
         // 明确告知下游不必再走 PremiumBind 兜底，省掉一次必然幂等的绑定写入
         payload.put("premiumBound", "true");
+        // B2-1 / A06：正版自动登录/一键登录是合法放行生产者，显式确认
+        payload.put("confirmed", "true");
         return payload;
     }
 

@@ -8,6 +8,8 @@ import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.noear.dami2.Dami;
+import org.noear.solon.Solon;
+import org.noear.solon.annotation.Consumes;
 import org.noear.solon.annotation.Controller;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Mapping;
@@ -38,6 +40,7 @@ import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.MailUtil;
 import xyz.apleax.ALogin.VO.*;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -242,17 +245,80 @@ public class Account {
 
     @SaIgnore
     @Mapping(path = "IsLogin", method = MethodType.ALL,
-            name = "是否登录", description = "检查是否登录")
-    public Result<Boolean> IsLogin(String token) {
+            name = "是否登录", description = "检查是否登录（只读：不读取 token、不投递登录放行事件）")
+    public Result<Boolean> IsLogin() {
         boolean isLogin = StpUtil.isLogin();
         if (isLogin) {
             StpUtil.updateLastActiveToNow();
-            // sessionToken 必须是本次请求的会话 token：不能按 account 反查"最后一个 token"（多端并存时会取错）
-            if (token != null) Dami.bus().send("LoginEvent", Map.of(
-                    "account", StpUtil.getLoginIdAsString(),
-                    "token", token,
-                    "sessionToken", StpUtil.getTokenValue()));
         }
         return ApiResults.ok(isLogin);
+    }
+
+    /**
+     * 确认进服登录（B2-1 / A06 修复）：把当前网页登录会话的 sessionToken 交给指定进服临时 token 对应的游戏连接。
+     * <p>
+     * 旧实现由 {@code IsLogin?token=} 在 GET 中直接投递 LoginEvent，导致任意外部页面只要能让已登录用户
+     * 加载一个带攻击者临时 token 的 URL（顶层 GET 在 SameSite=Lax 下仍携带 Cookie）即可把受害者会话写入
+     * 攻击者的游戏连接。现在副作用只保留在本 POST 接口，并同时要求：
+     * <ol>
+     *     <li>请求体是 JSON（类级 consumes 已先拦截非 application/json；方法内再严格校验前缀）；</li>
+     *     <li>来源为 {@code Sec-Fetch-Site: same-origin} 或 {@code Origin} 精确命中 {@code cross.allow-origin} 白名单；</li>
+     *     <li>当前请求已登录（本方法未标注 @SaIgnore，Sa-Token 拦截器先校验 401001）。</li>
+     * </ol>
+     * 通过后投递带 {@code confirmed=true} 的 LoginEvent；下游 {@code LoginEventListener} 只接受已确认事件。
+     *
+     * @param confirmVO 请求体 {@code {"token":"<进服临时 token>"}}
+     * @param ctx       请求上下文（读取 Content-Type / Origin / Sec-Fetch-Site）
+     * @return 成功 {@code data=true}
+     */
+    @Consumes("application/json")
+    @Mapping(path = "/GameLogin/Confirm", method = MethodType.POST,
+            name = "确认进服登录", description = "把当前网页会话交给进服链接对应的游戏连接")
+    public Result<Boolean> GameLoginConfirm(@Validated GameLoginConfirmVO confirmVO, Context ctx) {
+        String contentType = ctx.contentType();
+        if (contentType == null || !contentType.toLowerCase(Locale.ROOT).startsWith("application/json")) {
+            throw ApiException.of(ErrorCode.PARAM_INVALID);
+        }
+        String origin = ctx.header("Origin");
+        String fetchSite = ctx.header("Sec-Fetch-Site");
+        if (!isConfirmSourceAllowed(origin, fetchSite)) {
+            log.warn("拒绝进服登录确认：来源校验失败，origin={}, secFetchSite={}", origin, fetchSite);
+            throw ApiException.of(ErrorCode.CONFIRM_ORIGIN_REJECTED);
+        }
+        if (!StpUtil.isLogin()) throw ApiException.of(ErrorCode.NOT_LOGIN);
+        String token = confirmVO == null ? null : confirmVO.getToken();
+        if (token == null || token.isBlank()) throw ApiException.of(ErrorCode.GAME_TOKEN_MISSING);
+        // 只接受当前仍有效的进服临时 token（过期/伪造/已用后删除均解析失败），避免把无效事件投递到下游
+        if (SaTempUtil.parseToken(token, UUID.class) == null) throw ApiException.of(ErrorCode.GAME_TOKEN_INVALID);
+        String account = StpUtil.getLoginIdAsString();
+        String sessionToken = StpUtil.getTokenValue();
+        if (account == null || sessionToken == null || sessionToken.isBlank()) throw ApiException.of(ErrorCode.NOT_LOGIN);
+        StpUtil.updateLastActiveToNow();
+        Dami.bus().send("LoginEvent", Map.of(
+                "account", account,
+                "token", token,
+                "sessionToken", sessionToken,
+                "confirmed", "true"));
+        log.info("进服登录已确认，account={}", account);
+        return ApiResults.ok(true);
+    }
+
+    /**
+     * 进服登录确认的来源判定：{@code Sec-Fetch-Site: same-origin}，或 {@code Origin} 精确命中
+     * {@code cross.allow-origin} 白名单（逗号分隔、逐项 trim；{@code *} 不放行，避免白名单通配沦为任意来源）。
+     * 两个头都缺失时拒绝（浏览器同源 POST 会带 Origin，现代浏览器另带 Sec-Fetch-Site）。
+     */
+    private static boolean isConfirmSourceAllowed(String origin, String fetchSite) {
+        if (fetchSite != null && "same-origin".equalsIgnoreCase(fetchSite.trim())) return true;
+        if (origin == null || origin.isBlank()) return false;
+        String configured = Solon.cfg().get("cross.allow-origin", "");
+        if (configured == null || configured.isBlank()) return false;
+        String candidateOrigin = origin.trim();
+        for (String item : configured.split(",")) {
+            String allowed = item.trim();
+            if (allowed.isEmpty() || "*".equals(allowed)) continue;
+            if (allowed.equals(candidateOrigin)) return true;
+        }
+        return false;
     }
 }

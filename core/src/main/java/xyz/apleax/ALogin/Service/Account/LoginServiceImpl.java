@@ -290,6 +290,8 @@ public class LoginServiceImpl {
         payload.put("account", account);
         payload.put("token", token);
         if (sessionToken != null && !sessionToken.isBlank()) payload.put("sessionToken", sessionToken);
+        // B2-1 / A06：登录接口（账号密码/基岩密钥/进服链接带 token）是合法放行生产者，显式确认
+        payload.put("confirmed", "true");
         Dami.bus().send("LoginEvent", payload);
     }
 

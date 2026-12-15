@@ -41,6 +41,12 @@ public class LoginEventListener implements EventListener<Map<String, String>> {
     @Override
     public void onEvent(Event<Map<String, String>> event) {
         Map<String, String> map = event.getPayload();
+        // B2-1 / A06：只接受已确认的放行事件。旧 IsLogin?token= 等读取路径不再投递，
+        // 所有合法生产者（LoginServiceImpl / PremiumServiceImpl / GameLoginConfirm）都显式带 confirmed=true。
+        if (!"true".equals(map.get("confirmed"))) {
+            log.warn("拒绝未确认的登录放行事件（缺少 confirmed=true），account={}", map.get("account"));
+            return;
+        }
         UUID value = SaTempUtil.parseToken(map.get("token"), UUID.class);
         if (value == null) return;
         Player player = MinecraftServer.getConnectionManager().getOnlinePlayerByUuid(value);

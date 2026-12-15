@@ -42,6 +42,9 @@ public enum ErrorCode {
     PERMISSION_NODES_EMPTY(403004, "没有需要变更的权限节点"),
     PERMISSION_CHANGE_FAILED(403005, "权限变更失败：%s"),
     AUTO_LOGIN_DISABLED(403006, "该账号已关闭自动登录"),
+    // B2-1 / A06：确认进服登录必须来自白名单 Origin 或 Sec-Fetch-Site: same-origin
+    // （沿用项目约定：业务失败 HTTP 200 + body.code；仅 CLIENT_KEY_MISMATCH 使用 HTTP 403）
+    CONFIRM_ORIGIN_REJECTED(403007, "请求来源校验失败"),
     EMAIL_NOT_REGISTERED(404001, "该邮箱未注册"),
     ACCOUNT_NOT_FOUND(404002, "账号不存在"),
     VERIFY_CODE_INVALID(404003, "验证码错误"),
