@@ -89,11 +89,13 @@ public interface UserService {
     /**
      * 返回玩家档案
      *
-     * @param token    Token
-     * @param uuid     UUID
-     * @param playerIp 代理上报的真实客户端 IP（可空，仅 token 分支生效）
+     * @param token      Token
+     * @param uuid       UUID
+     * @param playerIp   调用方自报的客户端 IP（可空；仅 token 分支生效）。不再作为写入值，
+     *                   仅当服务端解析不可用时经严格字面量校验后作为兜底值（UNV-05 修复）
+     * @param resolvedIp Controller 按受信代理规则解析出的服务端 IP（可空；写入 last_login_ip 以此为准）
      */
-    GameProfile GameProfile(String token, String uuid, String playerIp);
+    GameProfile GameProfile(String token, String uuid, String playerIp, String resolvedIp);
 
     /**
      * 当前登录用户的配置（自动登录开关等）

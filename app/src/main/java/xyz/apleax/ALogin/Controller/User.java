@@ -12,6 +12,7 @@ import org.noear.solon.core.handle.UploadedFile;
 import org.noear.solon.data.annotation.Transaction;
 import org.noear.solon.validation.annotation.Valid;
 import org.noear.solon.validation.annotation.Validated;
+import xyz.apleax.ALogin.Config.ClientIpProperties;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.POJO.GameProfile;
@@ -19,6 +20,7 @@ import xyz.apleax.ALogin.Service.Remote.UserService;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 import xyz.apleax.ALogin.Util.ApiResults;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
+import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.ErrorUtils;
 import xyz.apleax.ALogin.VO.AutoLoginVO;
 import xyz.apleax.ALogin.VO.SkinDownloadVO;
@@ -245,10 +247,12 @@ public class User {
             ctx.status(400);
             throw ApiException.of(ErrorCode.PARAM_INVALID);
         }
+        // 服务端解析的客户端 IP：写入 last_login_ip 以此为准；playerIp 参数保留但语义变为「自报兜底值」（UNV-05）
+        String resolvedIp = resolveClientIp(ctx);
         try {
             GameProfile profile = null;
-            if (token != null && !token.isBlank()) profile = userService.GameProfile(token, "", playerIp);
-            else if (uuid != null && !uuid.isBlank()) profile = userService.GameProfile("", uuid, playerIp);
+            if (token != null && !token.isBlank()) profile = userService.GameProfile(token, "", playerIp, resolvedIp);
+            else if (uuid != null && !uuid.isBlank()) profile = userService.GameProfile("", uuid, playerIp, resolvedIp);
             if (profile == null) {
                 ctx.status(400);
                 throw ApiException.of(ErrorCode.PROFILE_NOT_FOUND);
@@ -258,5 +262,22 @@ public class User {
             if (ErrorUtils.findApiException(e) != null) ctx.status(400);
             throw e;
         }
+    }
+
+    /**
+     * 解析本次请求的客户端 IP（安全默认：不信任转发头），与 Account 控制器的 resolveClientIp 同款逻辑。
+     * <p>
+     * 不能用 {@code ctx.realIp()}：Solon 的 {@code HostUtil.getRealIp} 无条件优先 {@code X-Real-IP} /
+     * {@code X-Forwarded-For} 第一段，而这两个头客户端可任意伪造 —— GameProfile 的 playerIp 本就是自报值，
+     * 服务端解析必须同样只信受信代理白名单（{@code Security.client-ip.trusted-proxies}）内的转发头。
+     *
+     * @return 合法 IP 字面量；取不到/非法时返回 null（服务层按「服务端解析不可用」处理）
+     */
+    private static String resolveClientIp(Context ctx) {
+        if (ctx == null) return null;
+        return ClientIp.resolve(ctx.remoteIp(),
+                ctx.header(ClientIp.HEADER_FORWARDED_FOR),
+                ctx.header(ClientIp.HEADER_REAL_IP),
+                ClientIpProperties.trustedProxies());
     }
 }
