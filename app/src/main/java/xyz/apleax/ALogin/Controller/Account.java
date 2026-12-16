@@ -102,7 +102,7 @@ public class Account {
             name = "验证码", description = "获取一个验证码发送到请求的邮箱")
     public Result<Void> VerifyCode(@Validated VerifyCodeVO verifyCodeVO, Context context) {
         if (verifyCodeVO == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
-        // 登录挑战态重发：未注册/不存在统一 401005（不发信、不新增枚举面），
+        // 登录挑战态重发：未注册/已注册统一 401012（不发信、不新增枚举面），
         // 其余准入（非挑战态/锁定/60s 冷却/日上限）由 LoginThrottleService 判定并抛错。
         // B3-3：登录发信复用 VerifyCodeQuotaService 的统一发信配额（IP 短窗口 + IP 日 + 邮箱日，
         // 在 LoginThrottleService#tryClaimSend 真正发信前占用，自动发信/重发同样受限）；
@@ -111,7 +111,7 @@ public class Account {
         if (verifyCodeVO instanceof LoginVerifyCodeVO loginVerifyCodeVO) {
             String email = loginVerifyCodeVO.getEmail();
             String account = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
-            if (account == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, AccountType.EMAIL.getValue());
+            if (account == null) throw loginThrottleService.challengeRequiredForUnknown(email);
             loginThrottleService.issueChallenge(account, email, resolveClientIp(context));
             return ApiResults.ok();
         }
