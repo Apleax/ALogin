@@ -117,7 +117,7 @@ public class LoginThrottleService {
         this.verifyCodeSender = sender == null ? VerifyCodeUtil::sendAsync : sender;
     }
 
-    private static String maskEmail(String email) {
+    public static String maskEmail(String email) {
         if (email == null || email.isBlank()) return null;
         int at = email.indexOf('@');
         if (at <= 0) return "***";
@@ -246,6 +246,15 @@ public class LoginThrottleService {
         Map<String, Object> data = emailRetryData(email, retryAfterSeconds);
         data.put("codeSent", false);
         return ApiException.withData(ErrorCode.LOGIN_CHALLENGE_REQUIRED, data);
+    }
+
+    /**
+     * D-1：未注册/账号不存在时登录验证码请求的统一响应——复用 {@link #challengeRequiredError}，
+     * 与"已注册但非挑战态"的 401012 逐字段一致（{@code data={email:掩码, codeSent:false,
+     * retryAfterSeconds:0}}），不发信、不新增枚举面。由控制器在 accountIndex 查不到账号时抛出。
+     */
+    public ApiException challengeRequiredForUnknown(String email) {
+        return challengeRequiredError(maskEmail(email), 0L);
     }
 
     private ApiException lockedError(long remainingMillis, String email) {

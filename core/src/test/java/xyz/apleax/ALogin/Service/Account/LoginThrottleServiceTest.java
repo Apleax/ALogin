@@ -1019,6 +1019,37 @@ class LoginThrottleServiceTest {
         throttle.assertIpNotCooling("9.9.9.9");
     }
 
+    // ────────────── D-1：VerifyCode type=Login 未注册/已注册统一 401012（消除枚举 oracle） ──────────────
+
+    @Test
+    void unknownEmailChallengeResponseIsFieldIdenticalToRegisteredNonChallenge() {
+        // 未注册分支：控制器在 accountIndex 查不到账号时直接抛 challengeRequiredForUnknown
+        ApiException unknown = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> {
+                    throw throttle.challengeRequiredForUnknown("ghost@test.local");
+                });
+        Map<String, Object> unknownData = dataOf(unknown);
+
+        // 已注册非挑战态：开关关闭时 issueChallenge 直接 401012（LoginThrottleService disabled 分支）
+        props.enabled = false;
+        throttle = newService();
+        ApiException registered = assertApiError(ErrorCode.LOGIN_CHALLENGE_REQUIRED,
+                () -> throttle.issueChallenge("reg1", "reg1@example.com", IP));
+        Map<String, Object> registeredData = dataOf(registered);
+
+        assertEquals(unknown.errorCode(), registered.errorCode(), "错误码必须一致");
+        assertEquals(unknown.description(), registered.description(), "description 必须一致");
+        assertEquals(registeredData.keySet(), unknownData.keySet(), "data 字段集合必须逐字段一致");
+        assertEquals(Boolean.FALSE, unknownData.get("codeSent"), "未注册必须 codeSent=false");
+        assertEquals(Boolean.FALSE, registeredData.get("codeSent"));
+        assertEquals(0L, longOf(unknownData.get("retryAfterSeconds")), "未注册必须 retryAfterSeconds=0");
+        assertEquals(0L, longOf(registeredData.get("retryAfterSeconds")));
+        assertEquals("g***@test.local", unknownData.get("email"), "未注册邮箱脱敏：首字符***@域");
+        assertEquals("r***@example.com", registeredData.get("email"), "已注册邮箱脱敏：首字符***@域");
+        assertEquals(0, mailCount.get(), "未注册/已注册统一 401012 均不得发信");
+        assertEquals(0, rowCount(), "未注册不得创建 login_throttle 行");
+    }
+
     // ────────────────────────────── 测试夹具 ──────────────────────────────
 
     /**
