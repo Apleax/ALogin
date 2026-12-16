@@ -15,6 +15,7 @@ import java.net.URL;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -107,12 +108,14 @@ public final class MailUtil {
             return;
         }
         String subject = "[" + serverName + "] LuckPerms 权限变更通知";
-        Map<String, String> placeholders = Map.of(
-                "<operator/>", safe(operator),
-                "<target/>", safe(target),
-                "<summary/>", safe(summary),
-                "<time/>", LocalDateTime.now().format(DATETIME_FMT)
-        );
+        // 占位符值统一由 buildHtml 内的 safe() 转义（单点转义）；这里放原始值，
+        // 若在此处预转义会产生双重转义（如 "a < b" 渲染成 "a &lt; b" 字样）。
+        // 用 LinkedHashMap 而非 Map.of 以保留 null -> "" 的既有宽容语义（safe(null) == ""）。
+        Map<String, String> placeholders = new LinkedHashMap<>(4);
+        placeholders.put("<operator/>", operator);
+        placeholders.put("<target/>", target);
+        placeholders.put("<summary/>", summary);
+        placeholders.put("<time/>", LocalDateTime.now().format(DATETIME_FMT));
         try {
             for (String toEmail : toEmails) {
                 if (toEmail == null || toEmail.isBlank()) {
@@ -223,7 +226,31 @@ public final class MailUtil {
         });
     }
 
-    private static String safe(String v) {
-        return v == null ? "" : v;
+    /**
+     * HTML 转义（UNV-02 修复）：所有占位符值一律按纯文本处理，防止邮件模板 HTML 注入
+     * （如节点 key 中的 {@code </pre><script>...} 逃逸出 pre 标签）。
+     * {@code &} 必须最先转义，否则会把后续已生成的实体再转一遍（{@code &lt;} 变成 {@code &amp;lt;}）。
+     */
+    static String safe(String v) {
+        if (v == null) return "";
+        StringBuilder sb = null;
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            String rep = switch (c) {
+                case '&' -> "&amp;";
+                case '<' -> "&lt;";
+                case '>' -> "&gt;";
+                case '"' -> "&quot;";
+                case '\'' -> "&#39;";
+                default -> null;
+            };
+            if (rep == null) {
+                if (sb != null) sb.append(c);
+            } else {
+                if (sb == null) sb = new StringBuilder(v.length() + 16).append(v, 0, i);
+                sb.append(rep);
+            }
+        }
+        return sb == null ? v : sb.toString();
     }
 }
