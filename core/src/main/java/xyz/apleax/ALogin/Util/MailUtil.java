@@ -30,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class MailUtil {
     private static final Map<String, String> TEMPLATE_CACHE = new ConcurrentHashMap<>();
 
-    private static final String TPL_VERIFY_CODE = "email/RegVerifyCode.html";
+    private static final String TPL_VERIFY_CODE = "email/VerifyCode.html";
     private static final String TPL_PASSWORD_RESET_NOTIFY = "email/PasswordResetNotify.html";
     private static final String TPL_PERMISSION_CHANGE_NOTIFY = "email/PermissionChangeNotify.html";
 
@@ -135,7 +135,7 @@ public final class MailUtil {
      *
      * @param toEmail              收件人邮箱
      * @param subject              邮件主题
-     * @param templateRelativePath 模板相对于 {appName}/ 的路径，如 "email/RegVerifyCode.html"
+     * @param templateRelativePath 模板相对于 {appName}/ 的路径，如 "email/VerifyCode.html"
      * @param placeholders         占位符 → 替换值；{@code <servername/>} 会自动替换，无需放入
      * @return 是否成功提交发送（不代表邮件已投递）
      */
