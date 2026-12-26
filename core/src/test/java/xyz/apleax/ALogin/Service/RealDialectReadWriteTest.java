@@ -261,10 +261,11 @@ class RealDialectReadWriteTest {
         try (var stream = Files.list(dir)) {
             files = stream.filter(p -> p.toString().endsWith(".sql")).sorted().toList();
         }
-        assertTrue(files.size() >= 9, "最新结构脚本应至少 9 个");
+        assertTrue(files.size() >= 11, "最新结构脚本应至少 11 个");
         try (Connection connection = ds.getConnection(); Statement statement = connection.createStatement()) {
             // 测试库必须是可丢弃的专用临时库：先清掉上一次运行留下的同名表，保证从空库开始
-            for (String table : List.of("playtime_session", "player_playtime", "account_login_state",
+            for (String table : List.of("two_factor_enrollment", "account_two_factor",
+                    "playtime_session", "player_playtime", "account_login_state",
                     "skin_library", "skin", "user_config", "login_throttle", "data_version", "account")) {
                 statement.execute("DROP TABLE IF EXISTS " + table);
             }

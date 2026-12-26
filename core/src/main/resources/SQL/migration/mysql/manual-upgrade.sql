@@ -1,13 +1,16 @@
 -- ============================================================================
--- ALogin 手工迁移脚本（MySQL）：已有 1.8.0 基线表的老库 -> data_version = 4
+-- ALogin 手工迁移脚本（MySQL）：已有 1.8.0 基线表的老库 -> data_version = 5
 --
--- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4。
+-- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4 / migrateV5。
 --
 -- 适用前提：
 --   * 库里已存在 1.8.0 基线表：account、skin、skin_library、user_config、login_throttle；
 --     account 已有 pepper_version / properties / last_login_ip / avatar 等列，skin 已有 avatar 列。
---   * 需要补齐 data_version、player_playtime、playtime_session、account_login_state 与 skin.properties。
+--   * 需要补齐 data_version、player_playtime、playtime_session、account_login_state、skin.properties，
+--     以及 v5 的双因素认证表 account_two_factor、two_factor_enrollment。
 --   * 新空库不要执行本脚本：请直接执行 SQL/mysql/*.sql（最新完整结构）。
+--   * 版本说明：早先规划的 v5“删除 account 旧列”只是未落地计划，已顺延；实际 v5 = 双因素认证表。
+--     本脚本不删除任何 account 旧列（last_login_ip / properties / avatar 均保留）。
 --
 -- 执行方式（务必先备份；在目标库上下文中执行，例如）：
 --   mysql --defaults-extra-file=<有 DDL 权限的账号配置文件> --default-character-set=utf8mb4 <数据库名> < manual-upgrade.sql
@@ -17,7 +20,8 @@
 --   * 建表全部使用 CREATE TABLE IF NOT EXISTS；
 --   * skin.properties 先查 information_schema，只有列不存在时才 PREPARE 执行 ALTER；
 --   * 回填只在目标行缺失（account_login_state）或为 NULL（skin.properties）时写入，不覆盖已有值；
---   * data_version(id=1) 用 upsert 置为 4，始终单行。
+--   * data_version(id=1) 用 upsert 置为 5，始终单行。
+--   * 已由上一版脚本升到 4 的库可直接重跑本脚本：已有表/列跳过，补建 v5 两表并把版本置为 5。
 --
 -- 事务说明：MySQL 的 DDL 会隐式提交，无法把整个脚本放进一个事务。
 --   若中途失败（例如权限不足、磁盘满、被 kill），已成功的 DDL 会保留；排除原因后直接重跑本脚本即可。
@@ -26,7 +30,7 @@
 
 -- ----------------------------------------------------------------------------
 -- 0) data_version：单行版本表（v1 引入）。
---    老库原先没有此表；建好后由脚本末尾写入 id = 1, version = 4。
+--    老库原先没有此表；建好后由脚本末尾写入 id = 1, version = 5。
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `data_version`
 (
@@ -113,6 +117,44 @@ EXECUTE alogin_manual_upgrade_stmt;
 DEALLOCATE PREPARE alogin_manual_upgrade_stmt;
 
 -- ----------------------------------------------------------------------------
+-- 3.5) v5：TOTP 双因素认证表 account_two_factor、two_factor_enrollment
+--      （DDL 与 DatabaseSchemaManager.createAccountTwoFactorSql / createTwoFactorEnrollmentSql 完全一致）
+--      两表均按 account 主键并外键引用 account(account) ON DELETE CASCADE ON UPDATE CASCADE。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `account_two_factor`
+(
+    `account`           varchar(8)     NOT NULL COMMENT '账号',
+    `credential_id`     varchar(36)    NOT NULL COMMENT 'TOTP 凭据 ID',
+    `secret_ciphertext` varbinary(256) NOT NULL COMMENT 'TOTP 密钥密文（不存明文）',
+    `key_version`       int            NOT NULL COMMENT '加密密钥版本（正整数）',
+    `last_used_step`    bigint                  DEFAULT NULL COMMENT '已成功使用的最大 TOTP 时间步，用于防重放；NULL=从未使用',
+    `created_at`        bigint         NOT NULL COMMENT '创建时间（epoch 毫秒）',
+    `updated_at`        bigint         NOT NULL COMMENT '更新时间（epoch 毫秒）',
+    PRIMARY KEY (`account`),
+    CONSTRAINT `ck_account_two_factor_key_version` CHECK (`key_version` > 0),
+    CONSTRAINT `fk_account_two_factor_account` FOREIGN KEY (`account`) REFERENCES `account` (`account`)
+        ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `two_factor_enrollment`
+(
+    `account`           varchar(8)     NOT NULL COMMENT '账号',
+    `credential_id`     varchar(36)    NOT NULL COMMENT '待确认的 TOTP 凭据 ID',
+    `secret_ciphertext` varbinary(256) NOT NULL COMMENT '待确认的 TOTP 密钥密文（不存明文）',
+    `key_version`       int            NOT NULL COMMENT '加密密钥版本（正整数）',
+    `expires_at`        bigint         NOT NULL COMMENT '确认截止时间（epoch 毫秒）',
+    `created_at`        bigint         NOT NULL COMMENT '创建时间（epoch 毫秒）',
+    PRIMARY KEY (`account`),
+    CONSTRAINT `ck_two_factor_enrollment_key_version` CHECK (`key_version` > 0),
+    CONSTRAINT `fk_two_factor_enrollment_account` FOREIGN KEY (`account`) REFERENCES `account` (`account`)
+        ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_0900_ai_ci;
+
+-- ----------------------------------------------------------------------------
 -- 4) 回填 + 写版本号（放在同一个事务里）
 -- ----------------------------------------------------------------------------
 START TRANSACTION;
@@ -131,8 +173,8 @@ UPDATE `skin` s
  WHERE s.`properties` IS NULL
    AND a.`properties` IS NOT NULL;
 
--- 4.3 data_version 置为 4：表中有 id=1 行则更新，没有则插入，始终只有这一行。
-INSERT INTO `data_version` (`id`, `version`) VALUES (1, 4)
-ON DUPLICATE KEY UPDATE `version` = 4;
+-- 4.3 data_version 置为 5：表中有 id=1 行则更新，没有则插入，始终只有这一行。
+INSERT INTO `data_version` (`id`, `version`) VALUES (1, 5)
+ON DUPLICATE KEY UPDATE `version` = 5;
 
 COMMIT;

@@ -117,6 +117,11 @@ Security:
     max-concurrent: 2
     # 排队超时（毫秒），超时返回 429004（默认 5000）
     queue-timeout-ms: 5000
+  # 双因素验证（TOTP）主密钥文件：相对运行目录 ./ALogin/，也可填绝对路径。
+  # 只存 32 字节主密钥，不存数据库；必须与数据库备份分开保存并单独备份。
+  # 文件缺失/损坏且库里已有 2FA 凭据时，验证拒绝放行（503030），不会自动生成新钥覆盖。
+  two-factor:
+    key-file: "two-factor-keys.json"
   # 安全响应头（B4-3）：全局 SecurityHeadersFilter 下发 XFO/XCTO/XXP/Referrer-Policy/Permissions-Policy/CSP
   headers:
     # 仅当为 true 时下发 Strict-Transport-Security: max-age=31536000; includeSubDomains；

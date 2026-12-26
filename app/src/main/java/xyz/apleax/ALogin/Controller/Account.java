@@ -156,6 +156,9 @@ public class Account {
             name = "登录", description = "登录接口，用于登录账号")
     public Result<SaTokenInfo> Login(@Validated LoginVO loginVO, Context ctx) {
         String token = ctx.param("token");
+        // 挑战令牌/AToken 都是敏感认证材料（包含经 Dami 代理抛出的 401015），登录入口统一禁缓存。
+        ctx.headerSet("Cache-Control", "no-store");
+        ctx.headerSet("Pragma", "no-cache");
         SaTokenInfo info = doLogin(loginVO, token == null || token.isBlank() ? null : token, ctx);
         return ApiResults.ok(info);
     }

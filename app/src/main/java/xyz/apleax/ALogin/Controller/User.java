@@ -61,7 +61,8 @@ public class User {
 
     @Mapping(path = "/Config", method = MethodType.GET,
             name = "获取用户配置", description = "返回当前账号的自动登录开关等个人配置")
-    public Result<UserConfigVO> Config() {
+    public Result<UserConfigVO> Config(Context ctx) {
+        if (ctx != null) ctx.headerSet("Cache-Control", "no-store");
         return ApiResults.ok(userService.getUserConfig());
     }
 

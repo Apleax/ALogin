@@ -115,4 +115,23 @@ class GameLoginFailureMessageTest {
         // sendApiFailure 依赖 null 判定"未识别 → 交给外层兜底"，不能被悄悄改成通用文案
         assertNull(LoginCommand.gameFailureMessage(ErrorCode.INTERNAL_ERROR, null));
     }
+
+    @Test
+    void twoFactorFailureMessagesUseApprovedText() {
+        assertEquals("动态令牌错误或已失效",
+                LoginCommand.gameFailureMessage(ErrorCode.TWO_FACTOR_INVALID, null));
+        assertEquals("动态令牌尝试过多，请 1 分钟后重试",
+                LoginCommand.gameFailureMessage(ErrorCode.TWO_FACTOR_THROTTLED, Map.of("retryAfterSeconds", 1L)));
+        assertEquals("动态令牌尝试过多，请 2 分钟后重试",
+                LoginCommand.gameFailureMessage(ErrorCode.TWO_FACTOR_THROTTLED, Map.of("retryAfterSeconds", 61)));
+        assertEquals("双因素验证服务暂不可用，请稍后重试",
+                LoginCommand.gameFailureMessage(ErrorCode.TWO_FACTOR_UNAVAILABLE, null));
+    }
+
+    @Test
+    void twoFactorGameInstructionsMatchApprovedCopy() {
+        assertEquals("用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /l code <6位动态码>", LoginCommand.USAGE);
+        assertEquals("密码验证成功，请输入 /l code <6位动态码>", LoginCommand.TWO_FACTOR_PROMPT);
+        assertEquals("验证已过期，请重新输入邮箱和密码登录", LoginCommand.TWO_FACTOR_EXPIRED);
+    }
 }

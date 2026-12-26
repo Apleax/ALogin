@@ -96,6 +96,99 @@ final class DialectSql {
         execute(connection, sql);
     }
 
+    /**
+     * 建一张列、主键、CHECK 都正确但缺少指向 account 外键的 account_two_factor，用于制造 v5 缺外键的半应用状态。
+     */
+    static void createAccountTwoFactorWithoutForeignKey(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "CREATE TABLE account_two_factor ("
+                    + "account varchar(8) NOT NULL, "
+                    + "credential_id varchar(36) NOT NULL, "
+                    + "secret_ciphertext varbinary(256) NOT NULL, "
+                    + "key_version int NOT NULL, "
+                    + "last_used_step bigint DEFAULT NULL, "
+                    + "created_at bigint NOT NULL, "
+                    + "updated_at bigint NOT NULL, "
+                    + "PRIMARY KEY (account), "
+                    + "CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0)"
+                    + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci";
+            case SQLSERVER -> "CREATE TABLE account_two_factor ("
+                    + "account NVARCHAR(8) NOT NULL, "
+                    + "credential_id NVARCHAR(36) NOT NULL, "
+                    + "secret_ciphertext VARBINARY(256) NOT NULL, "
+                    + "key_version INT NOT NULL, "
+                    + "last_used_step BIGINT NULL, "
+                    + "created_at BIGINT NOT NULL, "
+                    + "updated_at BIGINT NOT NULL, "
+                    + "CONSTRAINT pk_account_two_factor PRIMARY KEY (account), "
+                    + "CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0))";
+            case SQLITE -> "CREATE TABLE account_two_factor ("
+                    + "account TEXT NOT NULL, "
+                    + "credential_id TEXT NOT NULL, "
+                    + "secret_ciphertext BLOB NOT NULL, "
+                    + "key_version INTEGER NOT NULL, "
+                    + "last_used_step INTEGER NULL, "
+                    + "created_at INTEGER NOT NULL, "
+                    + "updated_at INTEGER NOT NULL, "
+                    + "CONSTRAINT pk_account_two_factor PRIMARY KEY (account), "
+                    + "CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0))";
+        };
+        execute(connection, sql);
+    }
+
+    /**
+     * 建一张列、CHECK、外键都正确但缺少主键的 two_factor_enrollment，用于制造 v5 缺主键的半应用状态。
+     * MySQL 会为外键列自动建索引，但不会生成 PRIMARY KEY；SQL Server / SQLite 同理。
+     */
+    static void createTwoFactorEnrollmentWithoutPrimaryKey(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "CREATE TABLE two_factor_enrollment ("
+                    + "account varchar(8) NOT NULL, "
+                    + "credential_id varchar(36) NOT NULL, "
+                    + "secret_ciphertext varbinary(256) NOT NULL, "
+                    + "key_version int NOT NULL, "
+                    + "expires_at bigint NOT NULL, "
+                    + "created_at bigint NOT NULL, "
+                    + "CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0), "
+                    + "CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account) "
+                    + "ON DELETE CASCADE ON UPDATE CASCADE"
+                    + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci";
+            case SQLSERVER -> "CREATE TABLE two_factor_enrollment ("
+                    + "account NVARCHAR(8) NOT NULL, "
+                    + "credential_id NVARCHAR(36) NOT NULL, "
+                    + "secret_ciphertext VARBINARY(256) NOT NULL, "
+                    + "key_version INT NOT NULL, "
+                    + "expires_at BIGINT NOT NULL, "
+                    + "created_at BIGINT NOT NULL, "
+                    + "CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0), "
+                    + "CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account) "
+                    + "ON DELETE CASCADE ON UPDATE CASCADE)";
+            case SQLITE -> "CREATE TABLE two_factor_enrollment ("
+                    + "account TEXT NOT NULL, "
+                    + "credential_id TEXT NOT NULL, "
+                    + "secret_ciphertext BLOB NOT NULL, "
+                    + "key_version INTEGER NOT NULL, "
+                    + "expires_at INTEGER NOT NULL, "
+                    + "created_at INTEGER NOT NULL, "
+                    + "CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0), "
+                    + "CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account) "
+                    + "ON DELETE CASCADE ON UPDATE CASCADE)";
+        };
+        execute(connection, sql);
+    }
+
+    /**
+     * 给最新结构的 two_factor_enrollment 追加一列，用于验证 v5 对“多余列”的拒绝（其余列与约束保持正确）。
+     */
+    static void addUnexpectedColumnToEnrollment(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "ALTER TABLE two_factor_enrollment ADD COLUMN unexpected_note varchar(16) DEFAULT NULL";
+            case SQLSERVER -> "ALTER TABLE two_factor_enrollment ADD unexpected_note NVARCHAR(16) NULL";
+            case SQLITE -> "ALTER TABLE two_factor_enrollment ADD COLUMN unexpected_note TEXT NULL";
+        };
+        execute(connection, sql);
+    }
+
     static void execute(Connection connection, String sql) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute(sql);

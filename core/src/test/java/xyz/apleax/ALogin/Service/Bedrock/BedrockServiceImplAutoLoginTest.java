@@ -49,7 +49,7 @@ class BedrockServiceImplAutoLoginTest {
         LoadingCache<AccountIndexCache, String> accountIndexCache = Caffeine.newBuilder().build(index ->
                 index.index() == AccountType.BEDROCK_XUID && XUID.equals(index.value()) ? ACCOUNT : null);
         LoadingCache<String, UserConfigPO> userConfigCache = Caffeine.newBuilder().build(UserConfigPO::defaults);
-        UserConfigServiceImpl userConfigService = new UserConfigServiceImpl(null, userConfigCache);
+        UserConfigServiceImpl userConfigService = new UserConfigServiceImpl(null, userConfigCache, null);
         Cache<String, Handoff> handoffCache = Caffeine.newBuilder().build();
         PremiumAssertionService assertion = new PremiumAssertionService() {
             @Override

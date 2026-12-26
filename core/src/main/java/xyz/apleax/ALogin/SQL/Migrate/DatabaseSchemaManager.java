@@ -10,8 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * 启动建表与结构版本迁移（MySQL / SQL Server / SQLite）。
@@ -26,12 +28,16 @@ public class DatabaseSchemaManager {
     /**
      * 当前程序支持的最新结构版本
      */
-    public static final int LATEST_SCHEMA_VERSION = 4;
+    public static final int LATEST_SCHEMA_VERSION = 5;
     /**
      * MySQL / SQL Server 的迁移互斥锁名
      */
     public static final String MIGRATION_LOCK_NAME = "alogin_schema_migration";
     private static final int DEFAULT_LOCK_TIMEOUT_SECONDS = 30;
+    private static final List<String> ACCOUNT_TWO_FACTOR_COLUMNS = List.of(
+            "account", "credential_id", "secret_ciphertext", "key_version", "last_used_step", "created_at", "updated_at");
+    private static final List<String> TWO_FACTOR_ENROLLMENT_COLUMNS = List.of(
+            "account", "credential_id", "secret_ciphertext", "key_version", "expires_at", "created_at");
 
     private final DatabaseDialect dialect;
     private final int lockTimeoutSeconds;
@@ -220,6 +226,7 @@ public class DatabaseSchemaManager {
                 case 2 -> migrateV2(connection);
                 case 3 -> migrateV3(connection);
                 case 4 -> migrateV4(connection);
+                case 5 -> migrateV5(connection);
                 default -> throw new IllegalStateException("未定义的数据库结构迁移版本: " + version);
             }
         } catch (Exception e) {
@@ -281,6 +288,26 @@ public class DatabaseSchemaManager {
         if (unfilledSkinPropertiesCount(connection) != 0) {
             throw new IllegalStateException("skin.properties 回填校验失败：仍有可回填行未写入");
         }
+    }
+
+    /**
+     * v5：TOTP 双因素认证表（account_two_factor、two_factor_enrollment）。
+     * 表不存在才按内置最新 DDL 建表；同名表已存在时逐项校验列集合、主键和外键，
+     * 任何与最新结构不一致的半应用状态都拒绝并保持版本不升，不能把“表已存在”当作已完成。
+     */
+    private void migrateV5(Connection connection) throws SQLException {
+        ensureTwoFactorTable(connection, "account_two_factor", ACCOUNT_TWO_FACTOR_COLUMNS, createAccountTwoFactorSql());
+        ensureTwoFactorTable(connection, "two_factor_enrollment", TWO_FACTOR_ENROLLMENT_COLUMNS, createTwoFactorEnrollmentSql());
+    }
+
+    private void ensureTwoFactorTable(Connection connection, String table, List<String> expectedColumns, String createSql)
+            throws SQLException {
+        if (!tableExists(connection, table)) {
+            executeCreateScript(connection, createSql);
+        }
+        verifyColumnsExactly(connection, table, expectedColumns);
+        verifyPrimaryKey(connection, table, List.of("account"));
+        verifyForeignKey(connection, table, List.of("account"), "account", List.of("account"));
     }
 
     private boolean isLoginStateBackfillComplete(Connection connection) throws SQLException {
@@ -446,6 +473,147 @@ public class DatabaseSchemaManager {
         }
     }
 
+    private List<String> tableColumns(Connection connection, String table) throws SQLException {
+        return switch (dialect) {
+            case MYSQL -> queryStrings(connection,
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                    table);
+            case SQLSERVER -> queryStrings(connection,
+                    "SELECT c.name FROM sys.columns c WHERE c.object_id = OBJECT_ID(?, N'U') ORDER BY c.column_id", table);
+            case SQLITE -> queryStrings(connection, "SELECT name FROM pragma_table_info(?) ORDER BY cid", table);
+        };
+    }
+
+    /**
+     * 列集合必须与最新结构完全一致：缺少列、存在多余列都拒绝，避免“同名表结构不对”被当成已迁移。
+     */
+    private void verifyColumnsExactly(Connection connection, String table, List<String> expectedColumns) throws SQLException {
+        List<String> actualColumns = tableColumns(connection, table);
+        List<String> missing = new ArrayList<>();
+        for (String column : expectedColumns) if (!actualColumns.contains(column)) missing.add(column);
+        List<String> unexpected = new ArrayList<>();
+        for (String column : actualColumns) if (!expectedColumns.contains(column)) unexpected.add(column);
+        if (missing.isEmpty() && unexpected.isEmpty()) return;
+        StringBuilder detail = new StringBuilder();
+        if (!missing.isEmpty()) detail.append("缺少列 ").append(missing);
+        if (!unexpected.isEmpty()) {
+            if (!detail.isEmpty()) detail.append("；");
+            detail.append("存在多余列 ").append(unexpected);
+        }
+        throw new IllegalStateException("数据表 " + table + " 列集合与 v5 最新结构不一致：" + detail);
+    }
+
+    private void verifyPrimaryKey(Connection connection, String table, List<String> expectedColumns) throws SQLException {
+        List<String> actualColumns = switch (dialect) {
+            case MYSQL -> queryStrings(connection,
+                    "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() "
+                            + "AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION", table);
+            case SQLSERVER -> queryStrings(connection,
+                    "SELECT c.name FROM sys.indexes i "
+                            + "JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
+                            + "JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
+                            + "WHERE i.object_id = OBJECT_ID(?, N'U') AND i.is_primary_key = 1 AND ic.is_included_column = 0 "
+                            + "ORDER BY ic.key_ordinal", table);
+            case SQLITE -> queryStrings(connection, "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", table);
+        };
+        if (!actualColumns.equals(expectedColumns)) {
+            throw new IllegalStateException("数据表 " + table + " 主键与 v5 最新结构不一致：期望 " + expectedColumns
+                    + "，实际 " + actualColumns);
+        }
+    }
+
+    private void verifyForeignKey(Connection connection, String table, List<String> columns, String refTable,
+                                  List<String> refColumns) throws SQLException {
+        List<String> actual = foreignKeySignatures(connection, table);
+        String expected = "(" + String.join(",", columns) + ")->" + refTable + "(" + String.join(",", refColumns)
+                + ")|del=cascade|upd=cascade";
+        if (!actual.contains(expected)) {
+            throw new IllegalStateException("数据表 " + table + " 缺少指向 " + refTable + "(" + String.join(",", refColumns)
+                    + ") 的 ON DELETE CASCADE ON UPDATE CASCADE 外键（列 " + String.join(",", columns) + "）；实际外键: " + actual);
+        }
+    }
+
+    private List<String> foreignKeySignatures(Connection connection, String table) throws SQLException {
+        Map<String, List<String>> columnsByKey = new LinkedHashMap<>();
+        Map<String, List<String>> refColumnsByKey = new LinkedHashMap<>();
+        Map<String, String> refTableByKey = new LinkedHashMap<>();
+        Map<String, String> rulesByKey = new LinkedHashMap<>();
+        if (dialect == DatabaseDialect.SQLITE) {
+            // 表名来自本类内置常量；SQLite 的 PRAGMA 不接受绑定参数
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery("PRAGMA foreign_key_list(" + table + ")")) {
+                while (rs.next()) {
+                    collectForeignKeyRow(columnsByKey, refColumnsByKey, refTableByKey, rulesByKey,
+                            "fk#" + rs.getInt("id"), rs.getString("from"), rs.getString("table"), rs.getString("to"),
+                            rs.getString("on_update"), rs.getString("on_delete"));
+                }
+            }
+        } else {
+            String sql = dialect == DatabaseDialect.MYSQL ? """
+                    SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
+                           rc.UPDATE_RULE, rc.DELETE_RULE
+                      FROM information_schema.KEY_COLUMN_USAGE k
+                      JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+                        ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA
+                       AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+                       AND rc.TABLE_NAME = k.TABLE_NAME
+                     WHERE k.TABLE_SCHEMA = DATABASE()
+                       AND k.TABLE_NAME = ?
+                       AND k.REFERENCED_TABLE_NAME IS NOT NULL
+                     ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION
+                    """ : """
+                    SELECT fk.name, cp.name, tr.name, cr.name, fk.update_referential_action_desc, fk.delete_referential_action_desc
+                      FROM sys.foreign_keys fk
+                      JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+                      JOIN sys.columns cp ON cp.object_id = fkc.parent_object_id AND cp.column_id = fkc.parent_column_id
+                      JOIN sys.tables tr ON tr.object_id = fk.referenced_object_id
+                      JOIN sys.columns cr ON cr.object_id = fkc.referenced_object_id AND cr.column_id = fkc.referenced_column_id
+                     WHERE fk.parent_object_id = OBJECT_ID(?, N'U')
+                     ORDER BY fk.name, fkc.constraint_column_id
+                    """;
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, table);
+                try (ResultSet rs = statement.executeQuery()) {
+                    while (rs.next()) {
+                        collectForeignKeyRow(columnsByKey, refColumnsByKey, refTableByKey, rulesByKey,
+                                rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6));
+                    }
+                }
+            }
+        }
+        List<String> signatures = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : columnsByKey.entrySet()) {
+            String key = entry.getKey();
+            signatures.add("(" + String.join(",", entry.getValue()) + ")->" + refTableByKey.get(key) + "("
+                    + String.join(",", refColumnsByKey.get(key)) + ")|" + rulesByKey.get(key));
+        }
+        return signatures;
+    }
+
+    private void collectForeignKeyRow(Map<String, List<String>> columnsByKey, Map<String, List<String>> refColumnsByKey,
+                                      Map<String, String> refTableByKey, Map<String, String> rulesByKey, String key,
+                                      String column, String refTable, String refColumn, String updateRule, String deleteRule) {
+        columnsByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(lowerOrEmpty(column));
+        refColumnsByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(lowerOrEmpty(refColumn));
+        refTableByKey.putIfAbsent(key, lowerOrEmpty(refTable));
+        rulesByKey.putIfAbsent(key, "del=" + lowerOrEmpty(deleteRule) + "|upd=" + lowerOrEmpty(updateRule));
+    }
+
+    private List<String> queryStrings(Connection connection, String sql, Object... params) throws SQLException {
+        List<String> values = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) statement.setObject(i + 1, params[i]);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) values.add(lowerOrEmpty(rs.getString(1)));
+            }
+        }
+        return values;
+    }
+
+    private static String lowerOrEmpty(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT);
+    }
+
     private void execute(Connection connection, String sql) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute(sql);
@@ -606,6 +774,7 @@ public class DatabaseSchemaManager {
             case 2 -> "游玩时间表";
             case 3 -> "账号登录态表";
             case 4 -> "皮肤属性列";
+            case 5 -> "双因素认证表";
             default -> "未知步骤";
         };
     }
@@ -797,6 +966,113 @@ public class DatabaseSchemaManager {
                         updated_at      INTEGER NOT NULL,
                         CONSTRAINT pk_account_login_state PRIMARY KEY (account),
                         CONSTRAINT fk_account_login_state_account FOREIGN KEY (account) REFERENCES account (account)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    )
+                    """;
+        };
+    }
+
+    private String createAccountTwoFactorSql() {
+        return switch (dialect) {
+            case MYSQL -> """
+                    CREATE TABLE `account_two_factor`
+                    (
+                        `account`           varchar(8)     NOT NULL COMMENT '账号',
+                        `credential_id`     varchar(36)    NOT NULL COMMENT 'TOTP 凭据 ID',
+                        `secret_ciphertext` varbinary(256) NOT NULL COMMENT 'TOTP 密钥密文（不存明文）',
+                        `key_version`       int            NOT NULL COMMENT '加密密钥版本（正整数）',
+                        `last_used_step`    bigint                  DEFAULT NULL COMMENT '已成功使用的最大 TOTP 时间步，用于防重放；NULL=从未使用',
+                        `created_at`        bigint         NOT NULL COMMENT '创建时间（epoch 毫秒）',
+                        `updated_at`        bigint         NOT NULL COMMENT '更新时间（epoch 毫秒）',
+                        PRIMARY KEY (`account`),
+                        CONSTRAINT `ck_account_two_factor_key_version` CHECK (`key_version` > 0),
+                        CONSTRAINT `fk_account_two_factor_account` FOREIGN KEY (`account`) REFERENCES `account` (`account`)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    ) ENGINE = InnoDB
+                      DEFAULT CHARSET = utf8mb4
+                      COLLATE = utf8mb4_0900_ai_ci
+                    """;
+            case SQLSERVER -> """
+                    CREATE TABLE account_two_factor
+                    (
+                        account           NVARCHAR(8)    NOT NULL,
+                        credential_id     NVARCHAR(36)   NOT NULL,
+                        secret_ciphertext VARBINARY(256) NOT NULL,
+                        key_version       INT            NOT NULL,
+                        last_used_step    BIGINT         NULL,
+                        created_at        BIGINT         NOT NULL,
+                        updated_at        BIGINT         NOT NULL,
+                        CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
+                        CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
+                        CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    )
+                    """;
+            case SQLITE -> """
+                    CREATE TABLE account_two_factor
+                    (
+                        account           TEXT    NOT NULL,
+                        credential_id     TEXT    NOT NULL,
+                        secret_ciphertext BLOB    NOT NULL,
+                        key_version       INTEGER NOT NULL,
+                        last_used_step    INTEGER NULL,
+                        created_at        INTEGER NOT NULL,
+                        updated_at        INTEGER NOT NULL,
+                        CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
+                        CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
+                        CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    )
+                    """;
+        };
+    }
+
+    private String createTwoFactorEnrollmentSql() {
+        return switch (dialect) {
+            case MYSQL -> """
+                    CREATE TABLE `two_factor_enrollment`
+                    (
+                        `account`           varchar(8)     NOT NULL COMMENT '账号',
+                        `credential_id`     varchar(36)    NOT NULL COMMENT '待确认的 TOTP 凭据 ID',
+                        `secret_ciphertext` varbinary(256) NOT NULL COMMENT '待确认的 TOTP 密钥密文（不存明文）',
+                        `key_version`       int            NOT NULL COMMENT '加密密钥版本（正整数）',
+                        `expires_at`        bigint         NOT NULL COMMENT '确认截止时间（epoch 毫秒）',
+                        `created_at`        bigint         NOT NULL COMMENT '创建时间（epoch 毫秒）',
+                        PRIMARY KEY (`account`),
+                        CONSTRAINT `ck_two_factor_enrollment_key_version` CHECK (`key_version` > 0),
+                        CONSTRAINT `fk_two_factor_enrollment_account` FOREIGN KEY (`account`) REFERENCES `account` (`account`)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    ) ENGINE = InnoDB
+                      DEFAULT CHARSET = utf8mb4
+                      COLLATE = utf8mb4_0900_ai_ci
+                    """;
+            case SQLSERVER -> """
+                    CREATE TABLE two_factor_enrollment
+                    (
+                        account           NVARCHAR(8)    NOT NULL,
+                        credential_id     NVARCHAR(36)   NOT NULL,
+                        secret_ciphertext VARBINARY(256) NOT NULL,
+                        key_version       INT            NOT NULL,
+                        expires_at        BIGINT         NOT NULL,
+                        created_at        BIGINT         NOT NULL,
+                        CONSTRAINT pk_two_factor_enrollment PRIMARY KEY (account),
+                        CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0),
+                        CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    )
+                    """;
+            case SQLITE -> """
+                    CREATE TABLE two_factor_enrollment
+                    (
+                        account           TEXT    NOT NULL,
+                        credential_id     TEXT    NOT NULL,
+                        secret_ciphertext BLOB    NOT NULL,
+                        key_version       INTEGER NOT NULL,
+                        expires_at        INTEGER NOT NULL,
+                        created_at        INTEGER NOT NULL,
+                        CONSTRAINT pk_two_factor_enrollment PRIMARY KEY (account),
+                        CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0),
+                        CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account)
                             ON DELETE CASCADE ON UPDATE CASCADE
                     )
                     """;

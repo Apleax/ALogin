@@ -1,13 +1,16 @@
 -- ============================================================================
--- ALogin 手工迁移脚本（SQL Server 2016+）：已有 1.8.0 基线表的老库 -> data_version = 4
+-- ALogin 手工迁移脚本（SQL Server 2016+）：已有 1.8.0 基线表的老库 -> data_version = 5
 --
--- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4。
+-- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4 / migrateV5。
 --
 -- 适用前提：
 --   * 库里已存在 1.8.0 基线表：account、skin、skin_library、user_config、login_throttle；
 --     account 已有 pepper_version / properties / last_login_ip / avatar 等列，skin 已有 avatar 列。
---   * 需要补齐 data_version、player_playtime、playtime_session、account_login_state 与 skin.properties。
+--   * 需要补齐 data_version、player_playtime、playtime_session、account_login_state、skin.properties，
+--     以及 v5 的双因素认证表 account_two_factor、two_factor_enrollment。
 --   * 新空库不要执行本脚本：请直接执行 SQL/sqlserver/*.sql（最新完整结构）。
+--   * 版本说明：早先规划的 v5“删除 account 旧列”只是未落地计划，已顺延；实际 v5 = 双因素认证表。
+--     本脚本不删除任何 account 旧列（last_login_ip / properties / avatar 均保留）。
 --
 -- 执行方式（务必先备份；选中目标数据库后执行整个文件）：
 --   sqlcmd -S <服务器> -U <DBA账号> -d <数据库名> -f 65001 -b -i manual-upgrade.sql
@@ -22,6 +25,7 @@
 --   * 建表、加列、建索引均先查系统视图/函数（OBJECT_ID、COL_LENGTH、sys.indexes），已存在则跳过；
 --   * 回填只在目标行缺失（account_login_state）或为 NULL（skin.properties）时写入，不覆盖已有值；
 --   * data_version(id=1) 有则 UPDATE、无则 INSERT，始终单行。
+--   * 已由上一版脚本升到 4 的库可直接重跑本脚本：已有表/列跳过，补建 v5 两表并把版本置为 5。
 --
 -- 事务：整个脚本在一个事务里，XACT_ABORT ON + TRY/CATCH；任何一步失败都会回滚本次执行的全部改动，
 --   修正原因（权限、磁盘、连接中断等）后直接重跑即可，不会留下“建了一半”的结构。
@@ -140,6 +144,46 @@ BEGIN TRY
     END;
 
     -- ------------------------------------------------------------------------
+    -- 3.5) v5：TOTP 双因素认证表 account_two_factor、two_factor_enrollment
+    --      （DDL 与 DatabaseSchemaManager.createAccountTwoFactorSql / createTwoFactorEnrollmentSql 完全一致）
+    --      两表均按 account 主键并外键引用 account(account) ON DELETE CASCADE ON UPDATE CASCADE。
+    -- ------------------------------------------------------------------------
+    IF OBJECT_ID(N'account_two_factor', N'U') IS NULL
+    BEGIN
+        CREATE TABLE account_two_factor
+        (
+            account           NVARCHAR(8)    NOT NULL,
+            credential_id     NVARCHAR(36)   NOT NULL,
+            secret_ciphertext VARBINARY(256) NOT NULL,
+            key_version       INT            NOT NULL,
+            last_used_step    BIGINT         NULL,
+            created_at        BIGINT         NOT NULL,
+            updated_at        BIGINT         NOT NULL,
+            CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
+            CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
+            CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
+                ON DELETE CASCADE ON UPDATE CASCADE
+        );
+    END;
+
+    IF OBJECT_ID(N'two_factor_enrollment', N'U') IS NULL
+    BEGIN
+        CREATE TABLE two_factor_enrollment
+        (
+            account           NVARCHAR(8)    NOT NULL,
+            credential_id     NVARCHAR(36)   NOT NULL,
+            secret_ciphertext VARBINARY(256) NOT NULL,
+            key_version       INT            NOT NULL,
+            expires_at        BIGINT         NOT NULL,
+            created_at        BIGINT         NOT NULL,
+            CONSTRAINT pk_two_factor_enrollment PRIMARY KEY (account),
+            CONSTRAINT ck_two_factor_enrollment_key_version CHECK (key_version > 0),
+            CONSTRAINT fk_two_factor_enrollment_account FOREIGN KEY (account) REFERENCES account (account)
+                ON DELETE CASCADE ON UPDATE CASCADE
+        );
+    END;
+
+    -- ------------------------------------------------------------------------
     -- 4) 回填 + 写版本号
     -- ------------------------------------------------------------------------
 
@@ -164,11 +208,11 @@ BEGIN TRY
      WHERE s.properties IS NULL
        AND a.properties IS NOT NULL;';
 
-    -- 4.3 data_version 置为 4：有 id=1 行则更新，没有则插入，始终只有这一行。
+    -- 4.3 data_version 置为 5：有 id=1 行则更新，没有则插入，始终只有这一行。
     IF EXISTS (SELECT 1 FROM data_version WHERE id = 1)
-        UPDATE data_version SET version = 4 WHERE id = 1;
+        UPDATE data_version SET version = 5 WHERE id = 1;
     ELSE
-        INSERT INTO data_version (id, version) VALUES (1, 4);
+        INSERT INTO data_version (id, version) VALUES (1, 5);
 
     COMMIT TRANSACTION;
 END TRY

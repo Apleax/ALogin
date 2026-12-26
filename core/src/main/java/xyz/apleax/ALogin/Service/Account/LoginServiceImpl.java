@@ -5,7 +5,6 @@ import cn.dev33.satoken.stp.StpUtil;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
-import org.noear.dami2.Dami;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
@@ -20,11 +19,13 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
+import xyz.apleax.ALogin.Service.TwoFactor.AccountLockGuard;
+import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorChallengeService;
+import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorService;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -64,6 +65,12 @@ public class LoginServiceImpl {
 
     private final AccountLoginStateService loginStateService;
 
+    private final TwoFactorService twoFactorService;
+
+    private final AccountLockGuard accountLock;
+
+    private final LoginSessionCompleter sessionCompleter;
+
     public LoginServiceImpl(
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
@@ -73,7 +80,10 @@ public class LoginServiceImpl {
             Argon2Gate argon2Gate,
             LoginThrottleService throttle,
             PepperUpgradeWriter pepperUpgradeWriter,
-            AccountLoginStateService loginStateService) {
+            AccountLoginStateService loginStateService,
+            TwoFactorService twoFactorService,
+            AccountLockGuard accountLock,
+            LoginSessionCompleter sessionCompleter) {
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
@@ -83,6 +93,9 @@ public class LoginServiceImpl {
         this.throttle = throttle;
         this.pepperUpgradeWriter = pepperUpgradeWriter;
         this.loginStateService = loginStateService;
+        this.twoFactorService = twoFactorService;
+        this.accountLock = accountLock;
+        this.sessionCompleter = sessionCompleter;
     }
 
     /**
@@ -128,11 +141,13 @@ public class LoginServiceImpl {
         String currentLoginId = StpUtil.isLogin() ? StpUtil.getLoginIdAsString() : null;
         if (account.equals(currentLoginId)) {
             String storedIp = loginStateService.getLastLoginIp(account);
-            if (storedIp != null && storedIp.equals(realIp) && device.getKey().equals(StpUtil.getLoginDeviceType())) {
+            boolean twoFactorEnabled = twoFactorService != null && twoFactorService.isEnabled(account);
+            if (!twoFactorEnabled && storedIp != null && storedIp.equals(realIp)
+                    && device.getKey().equals(StpUtil.getLoginDeviceType())) {
                 recordLoginTimeWithoutIp(account, System.currentTimeMillis());
                 StpUtil.updateLastActiveToNow();
                 SaTokenInfo tokenInfo = StpUtil.getTokenInfo();
-                dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
+                sessionCompleter.dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
                 log.info("登录成功，email={}, mcUuid={}, loginMethod={}, device={}（复用当前会话）",
                         accountPO.getEmail(), accountPO.getMcUuid(), accountType.getKey(), device.getKey());
                 return tokenInfo;
@@ -206,36 +221,25 @@ public class LoginServiceImpl {
         // 红队 A#1：升级用 CAS 守卫，登录期间密码被重置时放弃升级、保留新密码）
         upgradePepperIfNeeded(account, rawPassword, storedPassword, storedSalt, pepperVersion, storedAlgorithm);
 
-        if (loginBO.isInternalProxy()) {
-            // 基岩版这次请求由 Geyser 扩展代发（internalProxy 只在 X-ALogin-Key 校验通过时由
-            // Account.resolveDevice 置位，不是 VO 字段），因此 real_ip 是扩展所在机器而不是玩家：写进
-            // 写进 last_login_ip 会污染数据，也会给"同 IP 复用当前会话"的免密快捷路径一个假判据，这里只记日志不落 IP。
-            // B5 DES-01 M2：基岩已合并到 game 键，且此分支的 accountType 是 EMAIL/ACCOUNT，不能按设备键或
-            // loginMethod 推断，只能用该独立内部标记。
-            log.info("基岩版登录由扩展代发，跳过登录 IP 更新（仅记录登录时间），account={}, real_ip={}", account, realIp);
-            recordLoginTimeWithoutIp(account, System.currentTimeMillis());
-        } else {
-            boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
-            if (!updated) {
-                log.error("更新最后登录 IP 失败，拒绝登录，account={}", account);
-                throw ApiException.of(ErrorCode.LOGIN_PERSIST_FAILED);
+        if (twoFactorService == null) {
+            return sessionCompleter.completePasswordLogin(account, accountType, device,
+                    loginBO.isInternalProxy(), realIp, token, true);
+        }
+        // pepper 升级可能刚改写口令哈希：重新取缓存行，让挑战记录升级后的口令版本摘要。
+        AccountPO currentAccount = accountCache.get(account);
+        if (currentAccount == null) currentAccount = accountPO;
+        AccountPO fingerprintAccount = currentAccount;
+        return accountLock.withLock(account, () -> {
+            TwoFactorChallengeService.Issued issued = twoFactorService.issueChallengeIfEnabled(
+                    account, fingerprintAccount, device, loginBO.isInternalProxy(), realIp, accountType, token);
+            if (issued != null) {
+                log.info("密码验证通过，等待双因素验证，account={}, device={}", account, device.getKey());
+                throw ApiException.withData(ErrorCode.TWO_FACTOR_REQUIRED,
+                        Map.of("challengeToken", issued.challengeToken(), "expiresAt", issued.expiresAt()));
             }
-        }
-
-        if (device == LoginDevice.GAME) {
-            // B5 DES-01 A：game 键 AToken 统一走缩短 TTL 的策略（timeout/activeTimeout 由可选配置决定）；
-            // 网页键（web_pc/web_mobile）继续使用全局 30 天 / 2 天配置。
-            GameATokenPolicy.login(account);
-        } else {
-            StpUtil.login(account, device.getKey());
-        }
-        StpUtil.getTokenSession().set("loginMethod", accountType.getKey());
-        log.info("登录成功，email={}, mcUuid={}, loginMethod={}, device={}",
-                accountPO.getEmail(), accountPO.getMcUuid(), accountType.getKey(), device.getKey());
-        SaTokenInfo tokenInfo = StpUtil.getTokenInfo();
-        // 本次登录刚生成的 token 随事件下发，避免下游按 account 反查"最后一个 token"取错端
-        dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
-        return tokenInfo;
+            return sessionCompleter.completePasswordLogin(account, accountType, device,
+                    loginBO.isInternalProxy(), realIp, token, true);
+        });
     }
 
     /**
@@ -370,17 +374,6 @@ public class LoginServiceImpl {
         if (upgraded) {
             log.info("账号 [{}] 的密码哈希已升级到 Argon2+pepper（版本 {}）", account, currentVersion);
         }
-    }
-
-    private void dispatchLoginEvent(String account, String token, String sessionToken) {
-        if (token == null) return;
-        Map<String, String> payload = new HashMap<>();
-        payload.put("account", account);
-        payload.put("token", token);
-        if (sessionToken != null && !sessionToken.isBlank()) payload.put("sessionToken", sessionToken);
-        // B2-1 / A06：登录接口（账号密码/基岩密钥/进服链接带 token）是合法放行生产者，显式确认
-        payload.put("confirmed", "true");
-        Dami.bus().send("LoginEvent", payload);
     }
 
     private String getAccountId(LoginBO loginBO, AccountType accountType) {

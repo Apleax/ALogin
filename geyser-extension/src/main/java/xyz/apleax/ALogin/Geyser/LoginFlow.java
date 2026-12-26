@@ -2,10 +2,13 @@ package xyz.apleax.ALogin.Geyser;
 
 import org.geysermc.cumulus.form.CustomForm;
 import org.geysermc.geyser.api.connection.GeyserConnection;
+import org.geysermc.geyser.api.event.bedrock.SessionDisconnectEvent;
 import org.geysermc.geyser.api.event.bedrock.SessionJoinEvent;
 import org.geysermc.geyser.api.event.java.ServerTransferEvent;
 import org.geysermc.geyser.api.extension.ExtensionLogger;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -20,6 +23,12 @@ final class LoginFlow {
     static final String FORM_TITLE = "登录";
     static final String FORM_HINT = "输入邮箱与密码后提交";
     static final String FORM_CLOSE_WARNING = "关闭登录窗口将退出服务器";
+    /** 双因素第二步表单文案(严格按契约, 不自创其它提示) */
+    static final String TWO_FACTOR_FORM_TITLE = "双因素验证";
+    static final String TWO_FACTOR_CODE_LABEL = "动态码";
+    static final String TWO_FACTOR_CODE_PLACEHOLDER = "输入验证器中的 6 位数字";
+    /** 第二步本地挑战已过期或待验证状态已丢失时的提示 */
+    static final String TWO_FACTOR_EXPIRED_MESSAGE = "验证已过期，请重新输入邮箱和密码登录";
     /** ALogin 不可用(网络/服务端故障)时给玩家的提示 */
     private static final String SERVICE_UNAVAILABLE = "登录服务暂不可用，请稍后重试";
     private static final String EMPTY_FIELDS = "邮箱和密码不能为空";
@@ -35,6 +44,10 @@ final class LoginFlow {
     private final Settings settings;
     private final ExtensionLogger logger;
     private final ALoginClient client;
+    /**
+     * 每连接待验证的双因素挑战: 只在内存, 成功/过期/冷却/关闭表单/重新加入/断线即清理; 不写日志
+     */
+    private final Map<GeyserConnection, TwoFactorGate.Pending> pendingTwoFactor = new ConcurrentHashMap<>();
 
     LoginFlow(Settings settings, ExtensionLogger logger) {
         this.settings = settings;
@@ -47,6 +60,7 @@ final class LoginFlow {
      */
     void onSessionJoin(SessionJoinEvent event) {
         GeyserConnection connection = event.connection();
+        pendingTwoFactor.remove(connection);
         markBedrock(connection);
         String xuid = connection.xuid();
         if (xuid == null || xuid.isBlank()) {
@@ -122,6 +136,25 @@ final class LoginFlow {
     }
 
     /**
+     * 双因素第二步表单(只有一个动态码输入项, 复用关闭提示); hint 为服务端描述, 无错误时不追加提示
+     */
+    private void openTwoFactorForm(GeyserConnection connection, String hint) {
+        CustomForm.Builder builder = CustomForm.builder()
+                .title(TWO_FACTOR_FORM_TITLE)
+                .input(TWO_FACTOR_CODE_LABEL, TWO_FACTOR_CODE_PLACEHOLDER);
+        if (hint != null && !hint.isBlank()) builder.label(hint);
+        builder.label(FORM_CLOSE_WARNING);
+        builder.validResultHandler((form, response) -> verifyTwoFactor(connection, response.asInput(0)));
+        builder.invalidResultHandler(result -> logger.warning("The two-factor form of " + connection.bedrockUsername()
+                + " got an invalid response (" + result.errorMessage() + "), at component " + result.componentIndex()));
+        builder.closedResultHandler(() -> {
+            pendingTwoFactor.remove(connection);
+            closeForm(connection);
+        });
+        connection.sendForm(builder.build());
+    }
+
+    /**
      * 玩家关闭表单: 让登录服把人踢掉, 不重开表单
      */
     private void closeForm(GeyserConnection connection) {
@@ -132,33 +165,102 @@ final class LoginFlow {
     }
 
     /**
-     * 表单回调: 校验输入 -> ALogin 登录 -> 签发票据 -> 补绑 XUID + transfer; 任一环节失败重开表单并提示
+     * 登录表单回调: 校验输入 -> ALogin 登录 -> (开启 2FA 则进入第二步) -> 签发票据 -> 补绑 XUID + transfer;
+     * 任一环节失败重开账号密码表单并提示
      */
     private void login(GeyserConnection connection, String email, String password) {
         if (email == null || email.isBlank() || password == null || password.isBlank()) {
+            pendingTwoFactor.remove(connection);
             openForm(connection, email, EMPTY_FIELDS);
             return;
         }
         String trimmedEmail = email.trim();
         ALoginClient.Result result = client.login(trimmedEmail, password);
+        if (result.twoFactorRequired()) {
+            pendingTwoFactor.put(connection, new TwoFactorGate.Pending(trimmedEmail, result.challengeToken(),
+                    result.expiresAt()));
+            openTwoFactorForm(connection, null);
+            return;
+        }
         if (!result.success()) {
+            pendingTwoFactor.remove(connection);
             openForm(connection, trimmedEmail, result.message());
             return;
         }
+        pendingTwoFactor.remove(connection);
+        completeLogin(connection, result.token(), trimmedEmail);
+    }
+
+    /**
+     * 双因素第二步回调: 只在待验证状态仍有效时调用验证接口, 按服务端业务码与本地过期时间分流
+     */
+    private void verifyTwoFactor(GeyserConnection connection, String code) {
+        TwoFactorGate.Pending pending = pendingTwoFactor.get(connection);
+        if (pending == null) {
+            openForm(connection, null, TWO_FACTOR_EXPIRED_MESSAGE);
+            return;
+        }
+        if (code == null || code.isBlank()) {
+            TwoFactorGate.Next next = TwoFactorGate.onBlankCode(pending, System.currentTimeMillis());
+            if (next == TwoFactorGate.Next.RESTART_LOGIN_EXPIRED) {
+                if (pendingTwoFactor.remove(connection, pending)) {
+                    openForm(connection, pending.email(), TWO_FACTOR_EXPIRED_MESSAGE);
+                }
+            } else if (pendingTwoFactor.get(connection) == pending) {
+                openTwoFactorForm(connection, null);
+            }
+            return;
+        }
+        ALoginClient.Result result = client.verifyTwoFactor(pending.challengeToken(), code);
+        TwoFactorGate.Next next = TwoFactorGate.onVerifyResult(result, pending, System.currentTimeMillis());
+        switch (next) {
+            case SUCCEED -> {
+                // 期间已断线/已被新登录替换则不再收尾, 避免把旧挑战的 token 交接出去
+                if (pendingTwoFactor.remove(connection, pending)) {
+                    completeLogin(connection, result.token(), pending.email());
+                }
+            }
+            case RETRY_TWO_FACTOR -> {
+                if (pendingTwoFactor.get(connection) == pending) openTwoFactorForm(connection, result.message());
+            }
+            case RESTART_LOGIN_EXPIRED -> {
+                if (pendingTwoFactor.remove(connection, pending)) {
+                    openForm(connection, pending.email(), TWO_FACTOR_EXPIRED_MESSAGE);
+                }
+            }
+            case RESTART_LOGIN -> {
+                if (pendingTwoFactor.remove(connection, pending)) {
+                    openForm(connection, pending.email(), result.message());
+                }
+            }
+        }
+    }
+
+    /**
+     * 密码或双因素验证通过后的统一收尾: 校验 XUID -> 签发票据 -> 补绑 XUID + transfer
+     */
+    private void completeLogin(GeyserConnection connection, String token, String email) {
         String xuid = connection.xuid();
         if (xuid == null || xuid.isBlank()) {
             logger.error("Missing the XUID of " + connection.bedrockUsername()
                     + ", unable to issue the login handoff");
-            openForm(connection, trimmedEmail, SERVICE_UNAVAILABLE);
+            openForm(connection, email, SERVICE_UNAVAILABLE);
             return;
         }
-        if (!handoff(xuid, result.token())) {
-            openForm(connection, trimmedEmail, SERVICE_UNAVAILABLE);
+        if (!handoff(xuid, token)) {
+            openForm(connection, email, SERVICE_UNAVAILABLE);
             return;
         }
         // 补绑走后台线程: 一次 HTTP 往返最长 3s 连接 + 5s 响应, 不能卡住 Geyser 事件线程
-        bindXuidAsync(result.token(), xuid, connection.bedrockUsername());
+        bindXuidAsync(token, xuid, connection.bedrockUsername());
         transferToGame(connection);
+    }
+
+    /**
+     * 断线清理: 丢弃该连接未完成的动态码验证状态
+     */
+    void onSessionDisconnect(SessionDisconnectEvent event) {
+        pendingTwoFactor.remove(event.connection());
     }
 
     /**

@@ -1,6 +1,7 @@
 package xyz.apleax.ALogin.Command;
 
 import cn.dev33.satoken.context.mock.SaTokenContextMockUtil;
+import cn.dev33.satoken.stp.SaTokenInfo;
 import cn.dev33.satoken.stp.StpUtil;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
@@ -9,6 +10,9 @@ import net.minestom.server.command.ArgumentParserType;
 import net.minestom.server.command.CommandSender;
 import net.minestom.server.command.builder.Command;
 import net.minestom.server.command.builder.arguments.Argument;
+import net.minestom.server.command.builder.arguments.ArgumentLiteral;
+import net.minestom.server.command.builder.arguments.ArgumentType;
+import net.minestom.server.command.builder.arguments.ArgumentWord;
 import net.minestom.server.entity.Player;
 import net.minestom.server.network.NetworkBuffer;
 import org.jetbrains.annotations.NotNull;
@@ -28,14 +32,16 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
-import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
-import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.Account.LoginServiceImpl;
+import xyz.apleax.ALogin.Service.Account.LoginSessionCompleter;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.PepperService;
 import xyz.apleax.ALogin.Service.Account.PepperUpgradeWriter;
 import xyz.apleax.ALogin.Service.Permission.PermissionService;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
+import xyz.apleax.ALogin.Service.TwoFactor.AccountLockGuard;
+import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorChallengeService;
+import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorService;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
@@ -61,6 +67,9 @@ import java.util.regex.Pattern;
 public class LoginCommand extends Command implements LifecycleBean {
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+@[A-Za-z0-9]+(\\.[A-Za-z0-9-]+)+$");
     private static final long ATTEMPT_COOLDOWN_MILLIS = 1_000L;
+    static final String USAGE = "用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /l code <6位动态码>";
+    static final String TWO_FACTOR_PROMPT = "密码验证成功，请输入 /l code <6位动态码>";
+    static final String TWO_FACTOR_EXPIRED = "验证已过期，请重新输入邮箱和密码登录";
 
     private final TransferAddress transfer = TransferAddress.parse(Solon.cfg().get("minestom.transfer"));
     private final String cookieKey = Solon.cfg().get("minestom.cookie-key");
@@ -68,7 +77,10 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final Map<UUID, Long> lastAttempts = new ConcurrentHashMap<>();
 
     private final PremiumAssertionService assertionService;
-    private final AccountLoginStateService loginStateService;
+    private final TwoFactorService twoFactorService;
+    private final AccountLockGuard accountLock;
+    private final LoginSessionCompleter sessionCompleter;
+    private final GameTwoFactorPendingService pendingChallenges;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
@@ -88,10 +100,16 @@ public class LoginCommand extends Command implements LifecycleBean {
                         PepperUpgradeWriter pepperUpgradeWriter,
                         PremiumAssertionService assertionService,
                         PermissionService permissionService,
-                        AccountLoginStateService loginStateService) {
+                        TwoFactorService twoFactorService,
+                        AccountLockGuard accountLock,
+                        LoginSessionCompleter sessionCompleter,
+                        GameTwoFactorPendingService pendingChallenges) {
         super("login", "l");
         this.assertionService = assertionService;
-        this.loginStateService = loginStateService;
+        this.twoFactorService = twoFactorService;
+        this.accountLock = accountLock;
+        this.sessionCompleter = sessionCompleter;
+        this.pendingChallenges = pendingChallenges;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
@@ -101,15 +119,36 @@ public class LoginCommand extends Command implements LifecycleBean {
         this.throttle = throttle;
         this.pepperUpgradeWriter = pepperUpgradeWriter;
 
-        setDefaultExecutor((sender, _) -> sender.sendMessage("用法: /l <邮箱> <密码>"));
+        setDefaultExecutor((sender, _) -> sender.sendMessage(USAGE));
 
         GreedyCredentials credentials = new GreedyCredentials("'邮箱' '密码'");
+
+        ArgumentLiteral codeLiteral = ArgumentType.Literal("code");
+        ArgumentWord codeWord = ArgumentType.Word("code");
+        addSyntax((sender, context) -> {
+            if (!(sender instanceof Player player)) return;
+            String code = context.get(codeWord);
+            long now = System.currentTimeMillis();
+            Long previous = lastAttempts.put(player.getUuid(), now);
+            if (previous != null && now - previous < ATTEMPT_COOLDOWN_MILLIS) {
+                sender.sendMessage("操作过于频繁，请稍后再试");
+                return;
+            }
+            loginExecutor.submit(() -> {
+                try {
+                    verifyTwoFactor(player, code);
+                } catch (Exception e) {
+                    log.warn("双因素验证指令处理异常，player={}: {}", player.getUuid(), e.getMessage());
+                    player.sendMessage("登录失败，请稍后再试");
+                }
+            });
+        }, codeLiteral, codeWord);
 
         addSyntax((sender, context) -> {
             String input = context.get(credentials);
             int split = input.indexOf(' ');
             if (split <= 0 || split == input.length() - 1) {
-                sender.sendMessage("用法: /l <邮箱> <密码>");
+                sender.sendMessage(USAGE);
                 return;
             }
             String emailStr = input.substring(0, split);
@@ -230,29 +269,78 @@ public class LoginCommand extends Command implements LifecycleBean {
 
         SaTokenContextMockUtil.setMockContext();
         try {
-            // B5 DES-01 A：/l 与其它游戏登录入口统一走 game 键 AToken TTL 策略（设备键仍为 game）
-            GameATokenPolicy.login(account);
-            StpUtil.getTokenSession().set("loginMethod", AccountType.EMAIL.getKey());
-            // realIp 已在验密前计算（限流 IP 冷却用），此处直接复用
-            boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
-            if (!updated) log.debug("最后登录 IP 或登录时间更新失败，account={}", account);
-            // 首次绑定：本次会话是正版时把正版 UUID 写入该账号（无断言则不触发）
-            PremiumAssertion assertion = assertionService.get(player.getUuid());
-            if (assertion != null) Dami.bus().send("PremiumBind", Map.of("account", account,
-                    "premiumUuid", assertion.uuid().toString(),
-                    "premiumName", assertion.name() == null ? "" : assertion.name()));
-            // 取本次刚生成的 token（按 account 反查"最后一个 token"在多端并存时会取到别的端）
-            String tokenValue = StpUtil.getTokenValue();
-            if (tokenValue == null || tokenValue.isBlank()) {
-                log.warn("登录指令处理失败：无法获取会话 token，account={}", account);
-                player.sendMessage("登录失败，请稍后再试");
-                return;
-            }
-            player.getPlayerConnection().storeCookie(cookieKey + ":token", tokenValue.getBytes(StandardCharsets.UTF_8));
-            player.getPlayerConnection().transfer(transfer.host(), transfer.port());
+            // pepper 升级可能已改写口令哈希：取升级后的行给挑战记录口令版本摘要。
+            AccountPO currentAccount = accountCache.get(account);
+            if (currentAccount == null) currentAccount = accountPO;
+            AccountPO fingerprintAccount = currentAccount;
+            String tokenValue = accountLock.withLock(account, () -> {
+                TwoFactorChallengeService.Issued issued = twoFactorService.issueChallengeIfEnabled(
+                        account, fingerprintAccount, LoginDevice.GAME, false, realIp, AccountType.EMAIL, null);
+                if (issued != null) {
+                    pendingChallenges.put(player.getUuid(), issued.challengeToken(), issued.expiresAt(), account);
+                    player.sendMessage(TWO_FACTOR_PROMPT);
+                    return null;
+                }
+                SaTokenInfo info = sessionCompleter.completePasswordLogin(account, AccountType.EMAIL,
+                        LoginDevice.GAME, false, realIp, null, false);
+                return info.getTokenValue();
+            });
+            if (tokenValue == null) return;
+            completeGameSession(player, account, tokenValue);
         } finally {
             SaTokenContextMockUtil.clearContext();
         }
+    }
+
+    /**
+     * 游戏内第二步：只认该玩家 UUID 当前待验证状态对应的挑战，不重新收邮箱密码。
+     * 动态码/令牌永不写日志或回显。
+     */
+    private void verifyTwoFactor(Player player, String code) {
+        GameTwoFactorPendingService.Pending pending = pendingChallenges.get(player.getUuid());
+        if (pending == null) {
+            player.sendMessage(TWO_FACTOR_EXPIRED);
+            return;
+        }
+        SaTokenContextMockUtil.setMockContext();
+        try {
+            SaTokenInfo info;
+            try {
+                info = twoFactorService.verifyLogin(pending.challengeToken(), code);
+            } catch (ApiException e) {
+                if (e.errorCode() == ErrorCode.TWO_FACTOR_THROTTLED) {
+                    pendingChallenges.remove(player.getUuid(), pending);
+                } else if (e.errorCode() == ErrorCode.TWO_FACTOR_INVALID
+                        && !twoFactorService.isLoginChallengeActive(pending.challengeToken())) {
+                    if (pendingChallenges.remove(player.getUuid(), pending)) player.sendMessage(TWO_FACTOR_EXPIRED);
+                    return;
+                }
+                if (!sendApiFailure(player, e)) throw e;
+                return;
+            }
+            // 校验期间玩家可能已重新提交密码产生新 pending；旧回调不得删除新状态，也不得越权收尾。
+            if (!pendingChallenges.remove(player.getUuid(), pending)) return;
+            completeGameSession(player, pending.account(), info == null ? null : info.getTokenValue());
+        } finally {
+            SaTokenContextMockUtil.clearContext();
+        }
+    }
+
+    /**
+     * 已验证的 /l 会话统一收尾：正版首次绑定兜底 → 写进服 Cookie → 转移。密码首步被 2FA 拦下时不会走到这里。
+     */
+    private void completeGameSession(Player player, String account, String tokenValue) {
+        if (tokenValue == null || tokenValue.isBlank()) {
+            log.warn("登录指令处理失败：无法获取会话 token，account={}", account);
+            player.sendMessage("登录失败，请稍后再试");
+            return;
+        }
+        PremiumAssertion assertion = assertionService.get(player.getUuid());
+        if (assertion != null) Dami.bus().send("PremiumBind", Map.of("account", account,
+                "premiumUuid", assertion.uuid().toString(),
+                "premiumName", assertion.name() == null ? "" : assertion.name()));
+        player.getPlayerConnection().storeCookie(cookieKey + ":token", tokenValue.getBytes(StandardCharsets.UTF_8));
+        player.getPlayerConnection().transfer(transfer.host(), transfer.port());
     }
 
     /**
@@ -367,6 +455,9 @@ public class LoginCommand extends Command implements LifecycleBean {
             case LOGIN_IP_THROTTLED, LOGIN_BUSY -> "登录请求过多，请稍后再试";
             case PEPPER_VERSION_EXPIRED -> "你已长时间未登录，请先到网页重置密码";
             case CREDENTIAL_MISMATCH -> AccountType.EMAIL.getValue() + "或密码错误";
+            case TWO_FACTOR_INVALID -> "动态令牌错误或已失效";
+            case TWO_FACTOR_THROTTLED -> "动态令牌尝试过多，请 " + ceilRetryMinutes(data) + " 分钟后重试";
+            case TWO_FACTOR_UNAVAILABLE -> "双因素验证服务暂不可用，请稍后重试";
             default -> null;
         };
     }

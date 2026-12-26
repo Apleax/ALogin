@@ -14,6 +14,7 @@ import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.SQL.Service.IUserConfigService;
+import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorService;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 
 /**
@@ -27,11 +28,14 @@ import xyz.apleax.ALogin.VO.UserConfigVO;
 public class UserConfigServiceImpl {
     private final IUserConfigService userConfigService;
     private final LoadingCache<@NotNull String, UserConfigPO> userConfigCache;
+    private final TwoFactorService twoFactorService;
 
     public UserConfigServiceImpl(@Ds("DataBase") IUserConfigService userConfigService,
-                                 @Inject("UserConfigCache") LoadingCache<@NotNull String, UserConfigPO> userConfigCache) {
+                                 @Inject("UserConfigCache") LoadingCache<@NotNull String, UserConfigPO> userConfigCache,
+                                 TwoFactorService twoFactorService) {
         this.userConfigService = userConfigService;
         this.userConfigCache = userConfigCache;
+        this.twoFactorService = twoFactorService;
     }
 
     /**
@@ -52,7 +56,8 @@ public class UserConfigServiceImpl {
     public UserConfigVO getConfig(String account) {
         UserConfigPO cfg = userConfigCache.get(account);
         return new UserConfigVO(!Boolean.FALSE.equals(cfg.getAutoLoginJava()),
-                !Boolean.FALSE.equals(cfg.getAutoLoginBedrock()));
+                !Boolean.FALSE.equals(cfg.getAutoLoginBedrock()),
+                twoFactorService != null && twoFactorService.isEnabled(account));
     }
 
     /**

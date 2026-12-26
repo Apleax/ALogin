@@ -23,6 +23,7 @@ import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.TwoFactor.AccountLockGuard;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 
@@ -143,8 +144,9 @@ class LoginServiceImplTest {
                 ipThrottleCache, ipSendQuotaCache, verifyCodeCache, quotaService);
         PepperUpgradeWriter writer = new PepperUpgradeWriter(accountService, accountCache);
         loginStateService = new AccountLoginStateService(db.loginStateService());
+        LoginSessionCompleter completer = new LoginSessionCompleter(loginStateService);
         service = new LoginServiceImpl(accountCache, accountIndexCache, fakeArgon2, selector,
-                pepper, gate, throttle, writer, loginStateService);
+                pepper, gate, throttle, writer, loginStateService, null, new AccountLockGuard(), completer);
     }
 
     @AfterEach

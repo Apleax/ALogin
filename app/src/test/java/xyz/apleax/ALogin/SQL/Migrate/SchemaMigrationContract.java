@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -46,8 +47,8 @@ abstract class SchemaMigrationContract {
     private static final List<String> BASELINE_TABLES =
             List.of("account", "login_throttle", "skin", "skin_library", "user_config");
     private static final List<String> EXPECTED_TABLES = List.of(
-            "account", "account_login_state", "data_version", "login_throttle", "player_playtime",
-            "playtime_session", "skin", "skin_library", "user_config");
+            "account", "account_login_state", "account_two_factor", "data_version", "login_throttle", "player_playtime",
+            "playtime_session", "skin", "skin_library", "two_factor_enrollment", "user_config");
     private static final Map<String, List<String>> EXPECTED_COLUMNS = expectedColumns();
     private static final Map<String, String> PRIMARY_KEY_COLUMNS = primaryKeyColumns();
     private static final long V2_MARKER_PLAYTIME_MS = 123_456L;
@@ -98,7 +99,7 @@ abstract class SchemaMigrationContract {
     void newEmptyDatabaseBootstrapsToLatestVersionAndIsIdempotent() throws Exception {
         DialectBackend db = newDatabase();
         DatabaseSchemaManager manager = manager(db);
-        assertEquals(4, DatabaseSchemaManager.LATEST_SCHEMA_VERSION, "契约要求当前最新结构版本为 4");
+        assertEquals(5, DatabaseSchemaManager.LATEST_SCHEMA_VERSION, "契约要求当前最新结构版本为 5");
 
         manager.bootstrap(db.dataSource());
 
@@ -108,7 +109,7 @@ abstract class SchemaMigrationContract {
         try (Connection c = db.openConnection()) {
             fresh = SchemaInspector.capture(c, db.dialect());
             assertLatestStructure(fresh);
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"), "data_version 只允许 id=1 一行");
             for (String table : EXPECTED_TABLES) {
                 if (!table.equals("data_version")) {
@@ -125,6 +126,12 @@ abstract class SchemaMigrationContract {
             List<String> loginState = fresh.columnsByTable().get("account_login_state");
             assertEquals(List.of("account", "last_login_ip", "last_login_time", "updated_at"), loginState,
                     "account_login_state 列集合/顺序");
+            assertEquals(List.of("account", "created_at", "credential_id", "key_version", "last_used_step",
+                            "secret_ciphertext", "updated_at"), fresh.columnsByTable().get("account_two_factor"),
+                    "account_two_factor 列集合");
+            assertEquals(List.of("account", "created_at", "credential_id", "expires_at", "key_version",
+                            "secret_ciphertext"), fresh.columnsByTable().get("two_factor_enrollment"),
+                    "two_factor_enrollment 列集合");
             assertTrue(fresh.columnsByTable().get("skin").contains("properties"), "skin 缺少 properties 列");
             firstSnapshot = snapshotAllTables(c);
             firstColumnDetails = SchemaInspector.columnDetails(c, db.dialect());
@@ -134,7 +141,7 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             assertEquals(firstSnapshot, snapshotAllTables(c), "二次 bootstrap 不得改动任何数据");
             assertEquals(fresh.normalized(db.dialect()), SchemaInspector.capture(c, db.dialect()).normalized(db.dialect()),
@@ -169,6 +176,8 @@ abstract class SchemaMigrationContract {
             assertFalse(baseline.columnsByTable().containsKey("player_playtime"));
             assertFalse(baseline.columnsByTable().containsKey("playtime_session"));
             assertFalse(baseline.columnsByTable().containsKey("account_login_state"));
+            assertFalse(baseline.columnsByTable().containsKey("account_two_factor"));
+            assertFalse(baseline.columnsByTable().containsKey("two_factor_enrollment"));
 
             LegacyFixtures.seedLegacy(c, dialect, profile);
 
@@ -201,7 +210,7 @@ abstract class SchemaMigrationContract {
         try (Connection c = db.openConnection()) {
             SchemaSnapshot migrated = SchemaInspector.capture(c, dialect);
             assertLatestStructure(migrated);
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
 
             verifyAccountsOriginalColumns(c, profile);
@@ -233,10 +242,10 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             assertEquals(firstSnapshot, snapshotAllTables(c),
-                    "二次 bootstrap 必须幂等：版本仍为 4，account_login_state.updated_at 等所有数据不得被重写");
+                    "二次 bootstrap 必须幂等：版本仍为 5，account_login_state.updated_at 等所有数据不得被重写");
             verifyAccountsOriginalColumns(c, profile);
             verifyLoginStateBackfilled(c, profile, started, finished);
             verifySkinBackfilled(c, profile);
@@ -251,16 +260,16 @@ abstract class SchemaMigrationContract {
         new DatabaseSchemaManager(db.dialect().key()).bootstrap(db.dataSource());
         try (Connection c = db.openConnection()) {
             assertThrows(SQLException.class,
-                    () -> executeUpdate(c, "INSERT INTO data_version (id, version) VALUES (1, 4)"),
+                    () -> executeUpdate(c, "INSERT INTO data_version (id, version) VALUES (1, 5)"),
                     "id=1 主键重复写入必须被拒绝");
             if (db.dialect() != DatabaseDialect.MYSQL) {
                 // SQLite / SQL Server 的 data_version DDL 与内置建表语句都带 CHECK (id = 1)；MySQL 版只有主键约束
                 assertThrows(SQLException.class,
-                        () -> executeUpdate(c, "INSERT INTO data_version (id, version) VALUES (2, 4)"),
+                        () -> executeUpdate(c, "INSERT INTO data_version (id, version) VALUES (2, 5)"),
                         db.dialect() + " 的 CHECK (id = 1) 必须拒绝 id=2");
             }
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"), "被拒绝的插入不得留下数据");
-            assertVersion(c, 4);
+            assertVersion(c, 5);
         }
     }
 
@@ -286,7 +295,7 @@ abstract class SchemaMigrationContract {
         long finished = System.currentTimeMillis();
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             assertV2MarkerRowsPreserved(c, profile);
@@ -314,7 +323,7 @@ abstract class SchemaMigrationContract {
         long finished = System.currentTimeMillis();
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyLoginStateBackfilled(c, profile, started, finished);
@@ -340,7 +349,7 @@ abstract class SchemaMigrationContract {
         manager(db).bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyManualLoginStatePreserved(c, profile);
             verifyAccountsOriginalColumns(c, profile);
@@ -365,7 +374,7 @@ abstract class SchemaMigrationContract {
         manager(db).bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyManualLoginStatePreserved(c, profile);
@@ -391,7 +400,7 @@ abstract class SchemaMigrationContract {
         manager(db).bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyManualLoginStatePreserved(c, profile);
@@ -432,7 +441,7 @@ abstract class SchemaMigrationContract {
     }
 
     /**
-     * 用例 4a 的延伸：DBA 补上缺失列后重启可继续迁移到 4。
+     * 用例 4a 的延伸：DBA 补上缺失列后重启可继续迁移到最新版本 5。
      */
     @Test
     void afterV3StructureConflictIsRepairedBootstrapCanComplete() throws Exception {
@@ -456,7 +465,7 @@ abstract class SchemaMigrationContract {
         long finished = System.currentTimeMillis();
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             SchemaSnapshot snapshot = SchemaInspector.capture(c, dialect);
             assertLatestStructure(snapshot);
             assertTrue(snapshot.columnsByTable().get("skin").contains("properties"));
@@ -500,10 +509,12 @@ abstract class SchemaMigrationContract {
                     SchemaSnapshot lockedOut = SchemaInspector.capture(c, dialect);
                     assertEquals(new TreeSet<>(List.of("account", "data_version", "login_throttle", "skin", "skin_library", "user_config")),
                             new TreeSet<>(lockedOut.columnsByTable().keySet()),
-                            "拿不到迁移锁时 initializeTables 也不得建表（v2/v3 新表与 v4 新列都不应出现）");
+                            "拿不到迁移锁时 initializeTables 也不得建表（v2/v3/v5 新表与 v4 新列都不应出现）");
                     assertFalse(lockedOut.columnsByTable().get("skin").contains("properties"),
                             "拿不到迁移锁时 v4 不得执行");
                     assertFalse(lockedOut.columnsByTable().containsKey("account_login_state"), "拿不到迁移锁时 v3 建表/回填不得执行");
+                    assertFalse(lockedOut.columnsByTable().containsKey("account_two_factor"), "拿不到迁移锁时 v5 建表不得执行");
+                    assertFalse(lockedOut.columnsByTable().containsKey("two_factor_enrollment"), "拿不到迁移锁时 v5 建表不得执行");
                     assertFalse(lockedOut.columnsByTable().containsKey("player_playtime"), "拿不到迁移锁时 v2 建表不得执行");
                     assertFalse(lockedOut.columnsByTable().containsKey("playtime_session"), "拿不到迁移锁时 v2 建表不得执行");
                     assertEquals(profile.total(), queryInt(c, "SELECT COUNT(*) FROM account"), "旧数据不得受影响");
@@ -520,7 +531,7 @@ abstract class SchemaMigrationContract {
             manager(db).bootstrap(db.dataSource());
             long finished = System.currentTimeMillis();
             try (Connection c = db.openConnection()) {
-                assertVersion(c, 4);
+                assertVersion(c, 5);
                 assertLatestStructure(SchemaInspector.capture(c, dialect));
                 verifyAccountsOriginalColumns(c, profile);
                 verifyLoginStateBackfilled(c, profile, started, finished);
@@ -546,26 +557,27 @@ abstract class SchemaMigrationContract {
         SchemaInspector.SchemaSnapshot schemaBefore;
         Map<String, List<String>> snapshotBefore;
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             schemaBefore = SchemaInspector.capture(c, dialect);
             // 人为制造"如果迁移逻辑继续执行就会补做"的待办：缺登录态行 + skin.properties 为 NULL
             int deleted = executeUpdate(c, "DELETE FROM account_login_state WHERE account IN (?, ?)", LegacyFixtures.accountName(0), LegacyFixtures.accountName(1));
             assertEquals(2, deleted);
             int nulled = executeUpdate(c, "UPDATE skin SET properties = NULL WHERE id = ?", 1L);
             assertEquals(1, nulled);
-            executeUpdate(c, "UPDATE data_version SET version = ? WHERE id = 1", 5);
-            assertEquals(5, currentVersion(c));
+            insertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
+            executeUpdate(c, "UPDATE data_version SET version = ? WHERE id = 1", 6);
+            assertEquals(6, currentVersion(c));
             snapshotBefore = snapshotAllTables(c);
         }
 
         IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
 
-        assertTrue(failure.getMessage().contains("5"), "异常应包含库内版本 5，实际: " + failure.getMessage());
+        assertTrue(failure.getMessage().contains("6"), "异常应包含库内版本 6，实际: " + failure.getMessage());
         assertTrue(failure.getMessage().contains("高于"), "异常应说明版本过高，实际: " + failure.getMessage());
-        assertTrue(failure.getMessage().contains("4"), "异常应包含支持的最新版本 4，实际: " + failure.getMessage());
+        assertTrue(failure.getMessage().contains("5"), "异常应包含支持的最新版本 5，实际: " + failure.getMessage());
 
         try (Connection c = db.openConnection()) {
-            assertEquals(5, currentVersion(c), "版本行不得被改写");
+            assertEquals(6, currentVersion(c), "版本行不得被改写");
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             assertEquals(profile.total() - 2, queryInt(c, "SELECT COUNT(*) FROM account_login_state"),
                     "版本过高时不得补做 v3 回填");
@@ -576,6 +588,8 @@ abstract class SchemaMigrationContract {
                 assertTrue(rs.next());
                 assertNull(rs.getString(1), "版本过高时不得补做 v4 回填（skin.properties 应保持 NULL）");
             }
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "版本过高时不得清理 v5 已有数据");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "版本过高时不得清理 v5 已有数据");
             assertEquals(schemaBefore.normalized(dialect), SchemaInspector.capture(c, dialect).normalized(dialect),
                     "版本过高时不得执行任何 DDL");
             assertEquals(snapshotBefore, snapshotAllTables(c), "版本过高时不得改动任何数据");
@@ -583,8 +597,8 @@ abstract class SchemaMigrationContract {
     }
 
     /**
-     * stored=5 且库结构不完整（缺 v2/v3 三张新表、skin 无 properties）：bootstrap 必须在 initializeTables 之前就拒绝，
-     * 不得补建任何已知缺失表/列、不得回填/改数据；版本保持 5，旧表数据原样。
+     * stored=6 且库结构不完整（缺 v2/v3/v5 五张新表、skin 无 properties）：bootstrap 必须在 initializeTables 之前就拒绝，
+     * 不得补建任何已知缺失表/列、不得回填/改数据；版本保持 6，旧表数据原样。
      */
     @Test
     void storedVersionAboveLatestOnIncompleteSchemaIsRejectedWithoutRecreatingMissingTables() throws Exception {
@@ -595,7 +609,7 @@ abstract class SchemaMigrationContract {
             createBaselineSchema(c, dialect);
             LegacyFixtures.seedLegacy(c, dialect, profile);
             createLatestTable(c, dialect, "data_version");
-            insertDataVersion(c, 5);
+            insertDataVersion(c, 6);
         }
         SchemaSnapshot schemaBefore;
         Map<String, List<String>> legacyBefore;
@@ -608,16 +622,17 @@ abstract class SchemaMigrationContract {
         }
 
         IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager(db).bootstrap(db.dataSource()));
-        assertTrue(failure.getMessage().contains("数据库结构版本 5 高于当前程序支持的最新版本 4"), "实际: " + failure.getMessage());
+        assertTrue(failure.getMessage().contains("数据库结构版本 6 高于当前程序支持的最新版本 5"), "实际: " + failure.getMessage());
 
         try (Connection c = db.openConnection()) {
-            assertEquals(5, currentVersion(c), "拒绝启动后版本号不得被改写");
+            assertEquals(6, currentVersion(c), "拒绝启动后版本号不得被改写");
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             SchemaSnapshot schemaAfter = SchemaInspector.capture(c, dialect);
             assertEquals(schemaBefore.normalized(dialect), schemaAfter.normalized(dialect),
                     "版本过高时不得执行任何 DDL（包括 initializeTables 补建缺失表）");
             assertEquals(schemaBefore.columnsByTable().keySet(), schemaAfter.columnsByTable().keySet());
-            for (String missing : List.of("account_login_state", "player_playtime", "playtime_session")) {
+            for (String missing : List.of("account_login_state", "account_two_factor", "player_playtime",
+                    "playtime_session", "two_factor_enrollment")) {
                 assertFalse(schemaAfter.columnsByTable().containsKey(missing), "版本过高时不得补建缺失表: " + missing);
             }
             assertFalse(schemaAfter.columnsByTable().get("skin").contains("properties"), "版本过高时不得加 skin.properties 列");
@@ -648,6 +663,8 @@ abstract class SchemaMigrationContract {
             assertEquals(0, currentVersion(c));
             assertFalse(SchemaInspector.capture(c, dialect).columnsByTable().get("skin").contains("properties"), "version=0 不得执行 v4");
             assertTableMissingOrEmpty(c, dialect, "account_login_state", "version=0 不得回填登录态");
+            assertTableMissingOrEmpty(c, dialect, "account_two_factor", "version=0 不得建 v5 表");
+            assertTableMissingOrEmpty(c, dialect, "two_factor_enrollment", "version=0 不得建 v5 表");
             assertTableMissingOrEmpty(c, dialect, "player_playtime", "version=0 不得写入 v2 表");
             assertTableMissingOrEmpty(c, dialect, "playtime_session", "version=0 不得写入 v2 表");
             assertEquals(profile.total(), queryInt(c, "SELECT COUNT(*) FROM account"));
@@ -662,6 +679,8 @@ abstract class SchemaMigrationContract {
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             assertFalse(SchemaInspector.capture(c, dialect).columnsByTable().get("skin").contains("properties"), "负版本不得执行 v4");
             assertTableMissingOrEmpty(c, dialect, "account_login_state", "负版本不得回填登录态");
+            assertTableMissingOrEmpty(c, dialect, "account_two_factor", "负版本不得建 v5 表");
+            assertTableMissingOrEmpty(c, dialect, "two_factor_enrollment", "负版本不得建 v5 表");
             assertTableMissingOrEmpty(c, dialect, "player_playtime", "负版本不得写入 v2 表");
             assertTableMissingOrEmpty(c, dialect, "playtime_session", "负版本不得写入 v2 表");
             verifyAccountsOriginalColumns(c, profile);
@@ -717,13 +736,17 @@ abstract class SchemaMigrationContract {
             assertHasForeignKey(snapshot, "playtime_session", List.of("account"), "account", List.of("account"), which);
             assertHasPrimaryKey(snapshot, "account_login_state", List.of("account"), which);
             assertHasForeignKey(snapshot, "account_login_state", List.of("account"), "account", List.of("account"), which);
+            assertHasPrimaryKey(snapshot, "account_two_factor", List.of("account"), which);
+            assertHasForeignKey(snapshot, "account_two_factor", List.of("account"), "account", List.of("account"), which);
+            assertHasPrimaryKey(snapshot, "two_factor_enrollment", List.of("account"), which);
+            assertHasForeignKey(snapshot, "two_factor_enrollment", List.of("account"), "account", List.of("account"), which);
             assertHasForeignKey(snapshot, "skin", List.of("mc_uuid"), "account", List.of("mc_uuid"), which);
         }
     }
 
     /**
      * 额外覆盖：不经 bootstrap 的 initializeTables，直接调用 public migrate(connection, false) 时，
-     * 被测类内置的 v2/v3/v4 DDL 建出的结构与最新 SQL/<dialect>/*.sql 新库结构一致。
+     * 被测类内置的 v2/v3/v4/v5 DDL 建出的结构与最新 SQL/<dialect>/*.sql 新库结构一致。
      */
     @Test
     void directMigrateOnLegacyBaselineMatchesFreshBootstrapSchema() throws Exception {
@@ -743,7 +766,7 @@ abstract class SchemaMigrationContract {
             started = System.currentTimeMillis();
             new DatabaseSchemaManager(dialect.key()).migrate(c, false);
             finished = System.currentTimeMillis();
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             migrated = SchemaInspector.capture(c, dialect);
             verifyAccountsOriginalColumns(c, profile);
             verifyLoginStateBackfilled(c, profile, started, finished);
@@ -785,7 +808,7 @@ abstract class SchemaMigrationContract {
 
         SchemaSnapshot migrated;
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             migrated = SchemaInspector.capture(c, dialect);
             assertLatestStructure(migrated);
             for (String table : EXPECTED_TABLES) {
@@ -796,7 +819,7 @@ abstract class SchemaMigrationContract {
 
         manager.bootstrap(db.dataSource());
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(migrated.normalized(dialect), SchemaInspector.capture(c, dialect).normalized(dialect),
                     "空基线二次 bootstrap 结构不得变化");
             for (String table : EXPECTED_TABLES) {
@@ -808,7 +831,7 @@ abstract class SchemaMigrationContract {
 
     /**
      * public initializeTables 只对缺失表建表：已存在的 5 张 1.8.0 旧表（含 skin 无 properties）不得被重建/ALTER，
-     * 数据原样保留；缺失的 4 张表按最新结构建为空表；重复调用为 no-op；随后 bootstrap 仍能完成 v4。
+     * 数据原样保留；缺失的 6 张表（v2/v3/v5 与 data_version）按最新结构建为空表；重复调用为 no-op；随后 bootstrap 仍能完成到 v5。
      */
     @Test
     void initializeTablesCreatesOnlyMissingTablesAndLeavesExistingTablesUntouched() throws Exception {
@@ -818,7 +841,8 @@ abstract class SchemaMigrationContract {
         DatabaseSchemaManager manager = manager(db);
         Map<String, List<String>> legacyBefore;
         List<String> missingTables = EXPECTED_TABLES.stream().filter(table -> !BASELINE_TABLES.contains(table)).toList();
-        assertEquals(List.of("account_login_state", "data_version", "player_playtime", "playtime_session"), missingTables);
+        assertEquals(List.of("account_login_state", "account_two_factor", "data_version", "player_playtime",
+                "playtime_session", "two_factor_enrollment"), missingTables);
         try (Connection c = db.openConnection()) {
             createBaselineSchema(c, dialect);
             LegacyFixtures.seedLegacy(c, dialect, profile);
@@ -834,7 +858,7 @@ abstract class SchemaMigrationContract {
             SchemaSnapshot after = SchemaInspector.capture(c, dialect);
             SchemaInspector.NormalizedSchema afterNormalized = after.normalized(dialect);
             assertEquals(new TreeSet<>(EXPECTED_TABLES), new TreeSet<>(after.columnsByTable().keySet()),
-                    "initializeTables 应只补齐缺失的 4 张表");
+                    "initializeTables 应只补齐缺失的 6 张表");
             for (String table : BASELINE_TABLES) {
                 assertEquals(before.columnsByTable().get(table), after.columnsByTable().get(table),
                         "已存在表的列集合/顺序不得被 initializeTables 改动: " + table);
@@ -864,7 +888,7 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
         long finished = System.currentTimeMillis();
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyLoginStateBackfilled(c, profile, started, finished);
@@ -912,9 +936,12 @@ abstract class SchemaMigrationContract {
             SchemaSnapshot afterFailure = SchemaInspector.capture(raw, dialect);
             assertTrue(afterFailure.columnsByTable().containsKey("account"), "失败前已提交的脚本应保留: account");
             assertTrue(afterFailure.columnsByTable().containsKey("account_login_state"), "失败前已提交的脚本应保留: account_login_state");
+            assertTrue(afterFailure.columnsByTable().containsKey("account_two_factor"), "失败前已提交的脚本应保留: account_two_factor");
             assertTrue(afterFailure.columnsByTable().containsKey("data_version"), "失败前已提交的脚本应保留: data_version");
             assertFalse(afterFailure.columnsByTable().containsKey("login_throttle"),
                     "失败脚本不得留下半套结构（login_throttle 表必须随索引失败一起回滚）");
+            assertFalse(afterFailure.columnsByTable().containsKey("two_factor_enrollment"),
+                    "失败后尚未执行到的建表脚本不得留下表: two_factor_enrollment");
 
             if (dialect == DatabaseDialect.SQLITE) {
                 executeUpdate(raw, "DROP TABLE collision_holder");
@@ -922,7 +949,7 @@ abstract class SchemaMigrationContract {
             manager.initializeTables(raw);
             SchemaSnapshot retried = SchemaInspector.capture(raw, dialect);
             assertEquals(new TreeSet<>(EXPECTED_TABLES), new TreeSet<>(retried.columnsByTable().keySet()),
-                    "故障解除后重试应补齐全部 9 张表");
+                    "故障解除后重试应补齐全部 11 张表");
             assertLatestStructure(retried);
         }
     }
@@ -950,7 +977,8 @@ abstract class SchemaMigrationContract {
             assertTrue(text.contains("当前数据库账号缺少 CREATE / ALTER / INDEX 等 DDL 权限"), "实际: " + text);
             assertTrue(text.contains("SQL/migration/" + dialect.key() + "/manual-upgrade.sql"), "实际: " + text);
             assertTrue(text.contains("新空库请按 SQL/" + dialect.key() + "/*.sql 手工建表"), "实际: " + text);
-            assertTrue(text.contains("data_version.version 置为 4"), "实际: " + text);
+            assertTrue(text.contains("data_version.version 置为 5"), "实际: " + text);
+            assertFalse(text.contains("data_version.version 置为 4"), "提示必须使用最新版本号 5: " + text);
             assertTrue(text.contains("原始错误: " + root), "实际: " + text);
             assertNotNull(failure.getCause(), "应保留原始 SQLException");
             assertTrue(failure.getCause() instanceof SQLException, "cause 应为 SQLException");
@@ -962,19 +990,24 @@ abstract class SchemaMigrationContract {
             if (dialect == DatabaseDialect.SQLITE) {
                 assertTrue(afterFailure.columnsByTable().containsKey("account"), "失败前已提交的单语句脚本应保留");
                 assertTrue(afterFailure.columnsByTable().containsKey("account_login_state"));
+                assertTrue(afterFailure.columnsByTable().containsKey("account_two_factor"),
+                        "失败前已提交的单语句脚本应保留: account_two_factor");
                 assertTrue(afterFailure.columnsByTable().containsKey("data_version"));
             } else {
                 assertFalse(afterFailure.columnsByTable().containsKey("account"), "首个建表脚本失败不得留下 account 表");
             }
             manager.initializeTables(raw);
-            assertLatestStructure(SchemaInspector.capture(raw, dialect));
+            SchemaSnapshot retried = SchemaInspector.capture(raw, dialect);
+            assertEquals(new TreeSet<>(EXPECTED_TABLES), new TreeSet<>(retried.columnsByTable().keySet()),
+                    "故障解除后重试应补齐全部 11 张表");
+            assertLatestStructure(retried);
         }
     }
 
     /**
-     * v4 的 ALTER 权限不足（代理注入）：异常必须带版本/步骤名 + 手工迁移脚本 + 置版本号 4 的提示；版本号不升；
+     * v4 的 ALTER 权限不足（代理注入）：异常必须带版本/步骤名 + 手工迁移脚本 + 置最新版本号 5 的提示；版本号不升；
      * 不得遗留半开事务/autoCommit；命名锁或 SQLite 写锁必须释放（原连接仍存活时另一会话可立即取得锁）；
-     * 故障解除后同一连接重试 migrate 可完成 v4 并回填。
+     * 故障解除后同一连接重试 migrate 可完成 v4 回填并继续执行 v5。
      */
     @Test
     void permissionDeniedDuringV4MigrationReportsStepHintKeepsVersionAndReleasesLock() throws Exception {
@@ -994,7 +1027,8 @@ abstract class SchemaMigrationContract {
             String text = failure.getMessage();
             assertTrue(text.contains("数据库结构迁移失败 [版本 4 / 皮肤属性列]"), "实际: " + text);
             assertTrue(text.contains("SQL/migration/" + dialect.key() + "/manual-upgrade.sql"), "实际: " + text);
-            assertTrue(text.contains("data_version.version 置为 4"), "实际: " + text);
+            assertTrue(text.contains("data_version.version 置为 5"), "手工迁移提示必须指向最新版本 5，实际: " + text);
+            assertFalse(text.contains("data_version.version 置为 4"), "手工迁移提示不得停留在旧版本 4: " + text);
             assertTrue(text.contains(root), "应含根因: " + text);
             assertNotNull(failure.getCause(), "应保留底层异常");
             assertTrue(raw.getAutoCommit(), "失败后 autoCommit 必须保持/恢复 true");
@@ -1002,6 +1036,8 @@ abstract class SchemaMigrationContract {
             assertVersion(raw, 3);
             SchemaSnapshot afterFailure = SchemaInspector.capture(raw, dialect);
             assertFalse(afterFailure.columnsByTable().get("skin").contains("properties"), "ALTER 失败后不得出现 properties 列");
+            assertFalse(afterFailure.columnsByTable().containsKey("account_two_factor"), "v4 失败后 v5 不得执行");
+            assertFalse(afterFailure.columnsByTable().containsKey("two_factor_enrollment"), "v4 失败后 v5 不得执行");
             verifyManualLoginStatePreserved(raw, profile);
             verifyAccountsOriginalColumns(raw, profile);
             assertEquals(profile.expectedSkinRows(), queryInt(raw, "SELECT COUNT(*) FROM skin"), "skin 行数不得变化");
@@ -1021,7 +1057,7 @@ abstract class SchemaMigrationContract {
 
             // 故障解除后，同一连接重试成功
             manager.migrate(raw, false);
-            assertVersion(raw, 4);
+            assertVersion(raw, 5);
             assertLatestStructure(SchemaInspector.capture(raw, dialect));
             verifyAccountsOriginalColumns(raw, profile);
             verifyManualLoginStatePreserved(raw, profile);
@@ -1030,7 +1066,7 @@ abstract class SchemaMigrationContract {
     }
 
     /**
-     * 空库首启时锁被其他会话占用：bootstrap（1 秒超时）必须失败且不得创建任何表；释放锁后正常 bootstrap 可到 v4。
+     * 空库首启时锁被其他会话占用：bootstrap（1 秒超时）必须失败且不得创建任何表；释放锁后正常 bootstrap 可到 v5。
      */
     @Test
     void lockHeldOnFreshDatabaseAbortsWithoutCreatingAnyTableAndSucceedsAfterRelease() throws Exception {
@@ -1074,7 +1110,7 @@ abstract class SchemaMigrationContract {
 
         new DatabaseSchemaManager(dialect.key()).bootstrap(db.dataSource());
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             for (String table : EXPECTED_TABLES) {
                 int expected = table.equals("data_version") ? 1 : 0;
@@ -1086,7 +1122,7 @@ abstract class SchemaMigrationContract {
     /**
      * 并发首启回归（原缺陷：initializeTables 在锁外，双实例首启时后完成者报“表已存在”启动失败）：
      * 第一实例已拿到迁移锁/SQLite 写锁、刚要通过第一条 CREATE TABLE 但暂停；此时第二实例（1 秒超时）bootstrap
-     * 必须因拿不到锁而中止且不得创建任何表；放行第一实例后其 bootstrap 成功到 v4，再次普通 bootstrap 幂等。
+     * 必须因拿不到锁而中止且不得创建任何表；放行第一实例后其 bootstrap 成功到 v5，再次普通 bootstrap 幂等。
      */
     @Test
     void concurrentFreshBootstrapSerializesOnLockWithoutDuplicatedDdl() throws Exception {
@@ -1141,14 +1177,14 @@ abstract class SchemaMigrationContract {
         }
         SchemaSnapshot before;
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             before = SchemaInspector.capture(c, dialect);
             assertLatestStructure(before);
         }
-        // 第三个实例（普通管理器）首启同一库：应走幂等路径，版本仍 4、结构不变
+        // 第三个实例（普通管理器）首启同一库：应走幂等路径，版本仍 5、结构不变
         new DatabaseSchemaManager(dialect.key()).bootstrap(db.dataSource());
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertEquals(before.normalized(dialect), SchemaInspector.capture(c, dialect).normalized(dialect));
         }
     }
@@ -1176,7 +1212,7 @@ abstract class SchemaMigrationContract {
         long finished = System.currentTimeMillis();
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyPartialV3Backfill(c, profile, started, finished);
@@ -1186,7 +1222,9 @@ abstract class SchemaMigrationContract {
 
     /**
      * 已有登录态行与 account.last_login_ip 冲突（非空不一致；或 account 为 NULL/空串而登录态残留旧 IP）：
-     * v3 必须报“回填校验失败”且不覆盖冲突行、不升版本；失败不改动任何数据；修正冲突行后可升级到 4 且保留原标记值。
+     * v3 必须报“回填校验失败”且不覆盖冲突行、不升版本；失败不改动任何数据、不升到 v4，也不执行 v5 回填/数据迁移；
+     * SQLite 整个初始化事务回滚，MySQL/SQL Server 的 initializeTables 在迁移前按最新完整结构补建了空的 v5 表，
+     * 属于既有启动语义（建表与版本迁移分离），断言只允许“空表存在”，不得有 v5 业务数据。修正冲突行后可升级到 5。
      */
     @Test
     void v3BackfillConflictingWithExistingLoginStateAbortsAndCanBeRepaired() throws Exception {
@@ -1206,7 +1244,7 @@ abstract class SchemaMigrationContract {
             assertNull(LegacyFixtures.rawLastLoginIp(2));
             assertEquals(1, executeUpdate(c, "UPDATE account_login_state SET last_login_ip = ? WHERE account = ?",
                     "203.0.113.9", LegacyFixtures.accountName(2)));
-            conflictBefore = snapshotAllTables(c);
+            conflictBefore = snapshotBeforeV5Tables(c);
         }
 
         IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
@@ -1216,9 +1254,24 @@ abstract class SchemaMigrationContract {
 
         try (Connection c = db.openConnection()) {
             assertVersion(c, 2);
-            assertFalse(SchemaInspector.capture(c, dialect).columnsByTable().get("skin").contains("properties"),
+            SchemaSnapshot afterFailure = SchemaInspector.capture(c, dialect);
+            assertFalse(afterFailure.columnsByTable().get("skin").contains("properties"),
                     "v3 校验失败后不得升到 v4");
-            assertEquals(conflictBefore, snapshotAllTables(c), "回填校验失败不得改写/覆盖任何行（含冲突行与版本号）");
+            if (dialect == DatabaseDialect.SQLITE) {
+                assertFalse(afterFailure.columnsByTable().containsKey("account_two_factor"),
+                        "SQLite 初始化/迁移同一事务失败回滚，不得留下 v5 空表");
+                assertFalse(afterFailure.columnsByTable().containsKey("two_factor_enrollment"),
+                        "SQLite 初始化/迁移同一事务失败回滚，不得留下 v5 空表");
+            } else {
+                assertTrue(afterFailure.columnsByTable().containsKey("account_two_factor"),
+                        "外部方言 initializeTables 先按最新结构补表（空表），不得误认为已执行 v5 数据迁移");
+                assertTrue(afterFailure.columnsByTable().containsKey("two_factor_enrollment"));
+                assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"),
+                        "v3 校验失败后 v5 表必须为空");
+                assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"),
+                        "v3 校验失败后 v5 表必须为空");
+            }
+            assertEquals(conflictBefore, snapshotBeforeV5Tables(c), "回填校验失败不得改写/覆盖任何行（含冲突行与版本号）");
             verifyAccountsOriginalColumns(c, profile);
         }
 
@@ -1230,7 +1283,7 @@ abstract class SchemaMigrationContract {
         }
         manager.bootstrap(db.dataSource());
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifyManualLoginStatePreserved(c, profile);
@@ -1239,8 +1292,8 @@ abstract class SchemaMigrationContract {
     }
 
     /**
-     * 版本号被人为回退到 1（但结构/数据已是 v4 且已完成回填）：重放 v2/v3/v4 只能校验并补版本号，
-     * 不得重写 account_login_state / skin（写守护触发器未被触发），也不得改动列定义。
+     * 版本号被人为回退到 1（但结构/数据已是 v5 且已完成回填）：重放 v2/v3/v4/v5 只能校验并补版本号，
+     * 不得重写 account_login_state / skin（写守护触发器未被触发）、不得重建或清理已有数据的 v5 表，也不得改动列定义。
      */
     @Test
     void rerunningStepsFromLoweredVersionOnMigratedSchemaIsIdempotentWithoutRewritingData() throws Exception {
@@ -1260,7 +1313,7 @@ abstract class SchemaMigrationContract {
         Map<String, List<String>> detailsBefore;
         Map<String, List<String>> rowsBeforeLowered;
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             migratedSchema = SchemaInspector.capture(c, dialect);
             assertLatestStructure(migratedSchema);
             detailsBefore = SchemaInspector.columnDetails(c, dialect);
@@ -1268,6 +1321,7 @@ abstract class SchemaMigrationContract {
             verifySkinBackfilled(c, profile);
             DialectSql.createLoginStateWriteGuard(c, dialect);
             DialectSql.createSkinWriteGuard(c, dialect);
+            insertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
             assertEquals(1, executeUpdate(c, "UPDATE data_version SET version = 1 WHERE id = 1"));
             rowsBeforeLowered = snapshotAllTables(c);
             assertEquals(1, currentVersion(c));
@@ -1276,7 +1330,7 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
 
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             Map<String, List<String>> rowsAfter = snapshotAllTables(c);
             for (String table : EXPECTED_TABLES) {
                 if (table.equals("data_version")) continue;
@@ -1371,7 +1425,7 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
         long firstFinished = System.currentTimeMillis();
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             verifyLoginStateBackfilled(c, profile, firstStarted, firstFinished);
             verifySkinBackfilled(c, profile);
             assertEquals(2, executeUpdate(c, "DELETE FROM account_login_state WHERE account IN (?, ?)",
@@ -1414,7 +1468,7 @@ abstract class SchemaMigrationContract {
         manager.bootstrap(db.dataSource());
         long secondFinished = System.currentTimeMillis();
         try (Connection c = db.openConnection()) {
-            assertVersion(c, 4);
+            assertVersion(c, 5);
             assertLatestStructure(SchemaInspector.capture(c, dialect));
             verifyAccountsOriginalColumns(c, profile);
             verifySkinBackfilled(c, profile);
@@ -1446,7 +1500,7 @@ abstract class SchemaMigrationContract {
 
     /**
      * SQLite 专用（对应 DataBaseConfig 对 SQLite 的 Hikari maxPoolSize=1 + PRAGMA foreign_keys=ON）：
-     * 经单连接池完成 1.8.0 基线 → v4 回填；随后 v3 冲突失败（事务回滚、连接归还池），修复后池内复用同一连接重试成功，
+     * 经单连接池完成 1.8.0 基线 → v4 回填并建 v5 表；随后 v3 冲突失败（事务回滚、连接归还池），修复后池内复用同一连接重试成功，
      * 仅补插缺失行并回填皮肤，不改写既有登录态行。
      */
     @Test
@@ -1475,7 +1529,7 @@ abstract class SchemaMigrationContract {
             manager.bootstrap(pool);
             long firstFinished = System.currentTimeMillis();
             try (Connection c = pool.getConnection()) {
-                assertVersion(c, 4);
+                assertVersion(c, 5);
                 assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
                 assertLatestStructure(SchemaInspector.capture(c, dialect));
                 verifyLoginStateBackfilled(c, profile, firstStarted, firstFinished);
@@ -1521,7 +1575,7 @@ abstract class SchemaMigrationContract {
             manager.bootstrap(pool);
             long retryFinished = System.currentTimeMillis();
             try (Connection c = pool.getConnection()) {
-                assertVersion(c, 4);
+                assertVersion(c, 5);
                 assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
                 assertLatestStructure(SchemaInspector.capture(c, dialect));
                 verifySkinBackfilled(c, profile);
@@ -1550,6 +1604,412 @@ abstract class SchemaMigrationContract {
                     assertEquals(profile.total(), count);
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ v5：TOTP 双因素认证表
+
+    /**
+     * v5 新表语义：二进制密文（含 0x00/0xFF 与 256 字节上限）原样往返；last_used_step 可空且可存超过 32 位的 BIGINT；
+     * key_version 必须为正数（CHECK）；主键拒绝重复账号；外键拒绝无主账号并 ON UPDATE/DELETE CASCADE。
+     */
+    @Test
+    void twoFactorTablesRoundTripBinaryAndEnforceConstraints() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        new DatabaseSchemaManager(dialect.key()).bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            if (dialect == DatabaseDialect.SQLITE) {
+                DialectSql.execute(c, "PRAGMA foreign_keys = ON");
+                assertEquals(1, queryInt(c, "PRAGMA foreign_keys"), "本用例需要开启 SQLite 外键约束以验证级联/拒绝");
+            }
+            insertMinimalAccount(c, 9101L, "twofa001", "00000000-0000-3000-8000-000000009101");
+            insertMinimalAccount(c, 9102L, "twofa002", "00000000-0000-3000-8000-000000009102");
+
+            byte[] ciphertext = new byte[256];
+            for (int i = 0; i < ciphertext.length; i++) ciphertext[i] = (byte) (i * 7 + 3);
+            String credentialId = "aaaaaaaa-bbbb-3ccc-8ddd-eeeeeeeeeeee";
+            long createdAt = 1_765_000_000_111L;
+            long updatedAt = 1_765_000_000_222L;
+            assertEquals(1, insertAccountTwoFactor(c, "twofa001", credentialId, ciphertext, 1, null, createdAt, updatedAt),
+                    "应写入合法的 account_two_factor 行");
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT credential_id, secret_ciphertext, key_version, last_used_step, created_at, updated_at FROM account_two_factor WHERE account = ?")) {
+                ps.setString(1, "twofa001");
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(credentialId, rs.getString(1));
+                    assertArrayEquals(ciphertext, rs.getBytes(2), "256 字节 secret_ciphertext 必须原样往返（setBytes/getBytes）");
+                    assertEquals(1, rs.getInt(3));
+                    rs.getLong(4);
+                    assertTrue(rs.wasNull(), "last_used_step 写入 NULL 后应保持 NULL");
+                    assertEquals(createdAt, rs.getLong(5));
+                    assertEquals(updatedAt, rs.getLong(6));
+                    assertFalse(rs.next());
+                }
+            }
+            long lastUsedStep = 3_000_000_001L;
+            assertEquals(1, executeUpdate(c, "UPDATE account_two_factor SET last_used_step = ?, updated_at = ? WHERE account = ?",
+                    lastUsedStep, updatedAt + 1, "twofa001"));
+            assertEquals(lastUsedStep, queryLong(c, "SELECT last_used_step FROM account_two_factor WHERE account = ?", "twofa001"),
+                    "last_used_step 必须能保存超过 32 位的 TOTP 时间步");
+
+            byte[] enrollmentCiphertext = {0x00, 0x01, 0x7f, (byte) 0x80, (byte) 0xff, 0x5a};
+            String enrollmentCredentialId = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+            long expiresAt = 4_000_000_000_123L;
+            long enrollmentCreatedAt = 4_000_000_000_000L;
+            assertEquals(1, insertTwoFactorEnrollment(c, "twofa001", enrollmentCredentialId, enrollmentCiphertext, 2,
+                    expiresAt, enrollmentCreatedAt), "应写入合法的 two_factor_enrollment 行");
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT credential_id, secret_ciphertext, key_version, expires_at, created_at FROM two_factor_enrollment WHERE account = ?")) {
+                ps.setString(1, "twofa001");
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(enrollmentCredentialId, rs.getString(1));
+                    assertArrayEquals(enrollmentCiphertext, rs.getBytes(2), "含 0x00/0xFF 的 secret_ciphertext 必须原样往返");
+                    assertEquals(2, rs.getInt(3));
+                    assertEquals(expiresAt, rs.getLong(4), "expires_at 必须能保存超过 32 位的 epoch 毫秒");
+                    assertEquals(enrollmentCreatedAt, rs.getLong(5));
+                    assertFalse(rs.next());
+                }
+            }
+
+            // key_version 必须为正数（MySQL 8.0.16+ / SQL Server / SQLite 均执行 CHECK）
+            assertThrows(SQLException.class, () -> insertAccountTwoFactor(c, "twofa002", credentialId, ciphertext, 0, null,
+                    createdAt, updatedAt), "account_two_factor.key_version=0 必须被拒绝");
+            assertThrows(SQLException.class, () -> insertTwoFactorEnrollment(c, "twofa002", enrollmentCredentialId,
+                    enrollmentCiphertext, -1, expiresAt, enrollmentCreatedAt), "two_factor_enrollment.key_version=-1 必须被拒绝");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "被拒绝的 key_version 不得留下行");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "被拒绝的 key_version 不得留下行");
+
+            // 主键：同一账号不能写第二行
+            assertThrows(SQLException.class, () -> insertAccountTwoFactor(c, "twofa001", credentialId, ciphertext, 1, null,
+                    createdAt, updatedAt), "account_two_factor 主键必须拒绝重复账号");
+            assertThrows(SQLException.class, () -> insertTwoFactorEnrollment(c, "twofa001", enrollmentCredentialId,
+                    enrollmentCiphertext, 2, expiresAt, enrollmentCreatedAt), "two_factor_enrollment 主键必须拒绝重复账号");
+
+            // 外键：账号不存在时拒绝写入
+            assertThrows(SQLException.class, () -> insertAccountTwoFactor(c, "ghost001", credentialId, ciphertext, 1, null,
+                    createdAt, updatedAt), "account_two_factor 外键必须拒绝不存在的账号");
+            assertThrows(SQLException.class, () -> insertTwoFactorEnrollment(c, "ghost001", enrollmentCredentialId,
+                    enrollmentCiphertext, 2, expiresAt, enrollmentCreatedAt), "two_factor_enrollment 外键必须拒绝不存在的账号");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"));
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"));
+
+            // ON UPDATE CASCADE / ON DELETE CASCADE
+            assertEquals(1, executeUpdate(c, "UPDATE account SET account = ? WHERE account = ?", "twofa01x", "twofa001"));
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor WHERE account = ?", "twofa01x"),
+                    "account(account) 更新应级联到 account_two_factor");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment WHERE account = ?", "twofa01x"),
+                    "account(account) 更新应级联到 two_factor_enrollment");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor WHERE account = ?", "twofa001"));
+            assertEquals(1, executeUpdate(c, "DELETE FROM account WHERE account = ?", "twofa01x"));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "删除账号应级联删除 account_two_factor");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "删除账号应级联删除 two_factor_enrollment");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account WHERE account = ?", "twofa002"), "未关联的其它账号不受级联影响");
+        }
+    }
+
+    /**
+     * v4 库（v2/v3 已建并回填、skin.properties 已加列并回填，版本号=4，尚无 v5 两表）自动升 v5：
+     * 只建两张 v5 表，不改写 v4 已有回填数据；带数据的 v5 表在二次 bootstrap 时不得被重建/清空。
+     */
+    @Test
+    void v5RecoversWhenBothTablesAlreadyExistWithDataAndVersionIsFour() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            createLatestTable(c, dialect, "account_two_factor");
+            createLatestTable(c, dialect, "two_factor_enrollment");
+            insertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
+            assertEquals(4, currentVersion(c));
+        }
+
+        DatabaseSchemaManager manager = manager(db);
+        manager.bootstrap(db.dataSource());
+        SchemaSnapshot schemaBefore;
+        Map<String, List<String>> rowsBefore;
+        Map<String, List<String>> detailsBefore;
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            SchemaSnapshot migrated = SchemaInspector.capture(c, dialect);
+            assertLatestStructure(migrated);
+            assertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
+            verifyAccountsOriginalColumns(c, profile);
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+            schemaBefore = migrated;
+            rowsBefore = snapshotAllTables(c);
+            detailsBefore = SchemaInspector.columnDetails(c, dialect);
+        }
+
+        Thread.sleep(15);
+        manager.bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertEquals(rowsBefore, snapshotAllTables(c), "二次 bootstrap 不得改写任何数据（含 v5 标记行）");
+            assertEquals(schemaBefore.normalized(dialect), SchemaInspector.capture(c, dialect).normalized(dialect),
+                    "二次 bootstrap 不得重建或改动 v5 表结构");
+            assertEquals(detailsBefore, SchemaInspector.columnDetails(c, dialect), "二次 bootstrap 不得改动列级元数据");
+            assertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+        }
+    }
+
+    /**
+     * v4 库 + DDL 只应用了一半（仅 account_two_factor 已建并已有数据，two_factor_enrollment 缺失）：
+     * bootstrap 必须补齐缺失表、保留已有表数据并升到 v5，不得重建/清空已存在的 v5 表。
+     */
+    @Test
+    void v5RecoversWhenOnlyAccountTwoFactorExistsAndVersionIsFour() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            createLatestTable(c, dialect, "account_two_factor");
+            insertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertFalse(SchemaInspector.capture(c, dialect).columnsByTable().containsKey("two_factor_enrollment"));
+        }
+
+        manager(db).bootstrap(db.dataSource());
+
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertLatestStructure(SchemaInspector.capture(c, dialect));
+            assertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "缺失的 two_factor_enrollment 应新建为空表");
+            verifyAccountsOriginalColumns(c, profile);
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+        }
+    }
+
+    /**
+     * v5 半应用且结构冲突：同名 account_two_factor 缺少 updated_at、two_factor_enrollment 已存在且版本号=4。
+     * 必须拒绝并指明版本/步骤/表/缺列，版本保持 4、v4 与 v5 现有结构与数据都不动；DBA 删掉错误同名表后重启可完成迁移。
+     */
+    @Test
+    void v5RejectsExistingAccountTwoFactorMissingColumnAndCanBeRepaired() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        SchemaInspector.NormalizedSchema schemaBefore;
+        Map<String, List<String>> legacyBefore;
+        List<String> twoFactorRowsBefore;
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            createLatestTable(c, dialect, "account_two_factor");
+            createLatestTable(c, dialect, "two_factor_enrollment");
+            insertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            DialectSql.execute(c, "ALTER TABLE account_two_factor DROP COLUMN updated_at");
+            SchemaSnapshot broken = SchemaInspector.capture(c, dialect);
+            assertFalse(broken.columnsByTable().get("account_two_factor").contains("updated_at"));
+            assertEquals(4, currentVersion(c));
+            schemaBefore = broken.normalized(dialect);
+            legacyBefore = snapshotBeforeV5Tables(c);
+            twoFactorRowsBefore = snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account");
+        }
+
+        DatabaseSchemaManager manager = manager(db);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
+        String text = failure.getMessage();
+        assertTrue(text.contains("数据库结构迁移失败 [版本 5 / 双因素认证表]"), "实际: " + text);
+        assertTrue(text.contains("account_two_factor") && text.contains("缺少列") && text.contains("updated_at"), "实际: " + text);
+        assertNotNull(failure.getCause(), "应保留底层原因");
+
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 4);
+            SchemaSnapshot afterFailure = SchemaInspector.capture(c, dialect);
+            assertEquals(schemaBefore, afterFailure.normalized(dialect), "校验失败不得补列/重建表或改动其它结构");
+            assertEquals(twoFactorRowsBefore, snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account"),
+                    "冲突表里的已有行不得被改写或清理");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"));
+            assertEquals(legacyBefore, snapshotBeforeV5Tables(c), "v4 旧表/回填数据不得被改动");
+            verifyAccountsOriginalColumns(c, profile);
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+            // 修复：DBA 删掉结构不正确的同名表，由下一次 bootstrap 按最新 DDL 重建
+            DialectSql.execute(c, "DROP TABLE account_two_factor");
+        }
+
+        manager.bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertLatestStructure(SchemaInspector.capture(c, dialect));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "重建后的表应为空");
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+        }
+    }
+
+    /**
+     * v5 半应用且结构冲突：同名 account_two_factor 列、主键、CHECK 都齐全但缺少指向 account 的外键，版本号=4。
+     * 必须拒绝并指明版本/步骤/表/外键，版本保持 4、结构与行数据原样；修复缺外键的表后重启可完成迁移。
+     */
+    @Test
+    void v5RejectsExistingAccountTwoFactorMissingForeignKeyAndCanBeRepaired() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        SchemaInspector.NormalizedSchema schemaBefore;
+        Map<String, List<String>> legacyBefore;
+        List<String> accountTwoFactorRowsBefore;
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            DialectSql.createAccountTwoFactorWithoutForeignKey(c, dialect);
+            createLatestTable(c, dialect, "two_factor_enrollment");
+            insertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertEquals(4, currentVersion(c));
+            schemaBefore = SchemaInspector.capture(c, dialect).normalized(dialect);
+            legacyBefore = snapshotBeforeV5Tables(c);
+            accountTwoFactorRowsBefore = snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account");
+        }
+
+        DatabaseSchemaManager manager = manager(db);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
+        String text = failure.getMessage();
+        assertTrue(text.contains("数据库结构迁移失败 [版本 5 / 双因素认证表]"), "实际: " + text);
+        assertTrue(text.contains("account_two_factor") && text.contains("外键"), "异常应指明缺少外键的表与原因，实际: " + text);
+
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 4);
+            assertEquals(schemaBefore, SchemaInspector.capture(c, dialect).normalized(dialect),
+                    "校验失败不得补建外键/重建表或改动其它结构");
+            assertEquals(accountTwoFactorRowsBefore, snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account"),
+                    "冲突表里的已有行不得被改写或清理");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"));
+            assertEquals(legacyBefore, snapshotBeforeV5Tables(c), "v4 旧表/回填数据不得被改动");
+            verifyAccountsOriginalColumns(c, profile);
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+            DialectSql.execute(c, "DROP TABLE account_two_factor");
+        }
+
+        manager.bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertLatestStructure(SchemaInspector.capture(c, dialect));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "重建后的表应为空");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"));
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+        }
+    }
+
+    /**
+     * v5 半应用且结构冲突：account_two_factor 已建且数据有效，two_factor_enrollment 列与外键正确但缺少主键，版本号=4。
+     * 必须拒绝并指明版本/步骤/表/主键，版本保持 4、两张表现有结构与数据都不动；重建缺主键的表后重跑完成迁移且保留第一张表的数据。
+     */
+    @Test
+    void v5RejectsExistingEnrollmentMissingPrimaryKeyAndKeepsFirstTableIntact() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        SchemaInspector.NormalizedSchema schemaBefore;
+        Map<String, List<String>> legacyBefore;
+        List<String> accountTwoFactorRowsBefore;
+        List<String> enrollmentRowsBefore;
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            createLatestTable(c, dialect, "account_two_factor");
+            insertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            DialectSql.createTwoFactorEnrollmentWithoutPrimaryKey(c, dialect);
+            insertTwoFactorEnrollmentMarkerRow(c, LegacyFixtures.accountName(0));
+            assertEquals(4, currentVersion(c));
+            schemaBefore = SchemaInspector.capture(c, dialect).normalized(dialect);
+            legacyBefore = snapshotBeforeV5Tables(c);
+            accountTwoFactorRowsBefore = snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account");
+            enrollmentRowsBefore = snapshotQuery(c, "SELECT * FROM two_factor_enrollment ORDER BY account");
+        }
+
+        DatabaseSchemaManager manager = manager(db);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
+        String text = failure.getMessage();
+        assertTrue(text.contains("数据库结构迁移失败 [版本 5 / 双因素认证表]"), "实际: " + text);
+        assertTrue(text.contains("two_factor_enrollment") && text.contains("主键"), "异常应指明缺少主键的表与原因，实际: " + text);
+
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 4);
+            assertEquals(schemaBefore, SchemaInspector.capture(c, dialect).normalized(dialect),
+                    "校验失败不得补建主键/重建表或改动其它结构");
+            assertEquals(accountTwoFactorRowsBefore, snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account"),
+                    "已存在且有效的 account_two_factor 不得被重建或清空");
+            assertEquals(enrollmentRowsBefore, snapshotQuery(c, "SELECT * FROM two_factor_enrollment ORDER BY account"),
+                    "冲突表里的已有行不得被改写或清理");
+            assertEquals(legacyBefore, snapshotBeforeV5Tables(c), "v4 旧表/回填数据不得被改动");
+            assertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertTwoFactorEnrollmentMarkerRow(c, LegacyFixtures.accountName(0));
+            DialectSql.execute(c, "DROP TABLE two_factor_enrollment");
+        }
+
+        manager.bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertLatestStructure(SchemaInspector.capture(c, dialect));
+            assertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "重建后的待确认表应为空");
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
+        }
+    }
+
+    /**
+     * v5 半应用且结构冲突：two_factor_enrollment 多出一个最新结构没有的列（其余列/约束正确），版本号=4。
+     * 必须按“列集合不一致”拒绝并指明多余列，版本保持 4、结构/行数据原样；删掉错误同名表后重跑完成迁移。
+     */
+    @Test
+    void v5RejectsExistingEnrollmentWithUnexpectedColumnAndCanBeRepaired() throws Exception {
+        DialectBackend db = newDatabase();
+        DatabaseDialect dialect = db.dialect();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        SchemaInspector.NormalizedSchema schemaBefore;
+        Map<String, List<String>> legacyBefore;
+        List<String> accountTwoFactorRowsBefore;
+        List<String> enrollmentRowsBefore;
+        try (Connection c = db.openConnection()) {
+            createVersion4Database(c, dialect, profile);
+            createLatestTable(c, dialect, "account_two_factor");
+            createLatestTable(c, dialect, "two_factor_enrollment");
+            DialectSql.addUnexpectedColumnToEnrollment(c, dialect);
+            insertTwoFactorMarkerRows(c, LegacyFixtures.accountName(0));
+            assertEquals(4, currentVersion(c));
+            schemaBefore = SchemaInspector.capture(c, dialect).normalized(dialect);
+            legacyBefore = snapshotBeforeV5Tables(c);
+            accountTwoFactorRowsBefore = snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account");
+            enrollmentRowsBefore = snapshotQuery(c, "SELECT * FROM two_factor_enrollment ORDER BY account");
+        }
+
+        DatabaseSchemaManager manager = manager(db);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> manager.bootstrap(db.dataSource()));
+        String text = failure.getMessage();
+        assertTrue(text.contains("数据库结构迁移失败 [版本 5 / 双因素认证表]"), "实际: " + text);
+        assertTrue(text.contains("two_factor_enrollment") && text.contains("多余列") && text.contains("unexpected_note"),
+                "异常应指明多余列的表与列名，实际: " + text);
+
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 4);
+            assertEquals(schemaBefore, SchemaInspector.capture(c, dialect).normalized(dialect),
+                    "校验失败不得删列/重建表或改动其它结构");
+            assertEquals(accountTwoFactorRowsBefore, snapshotQuery(c, "SELECT * FROM account_two_factor ORDER BY account"),
+                    "已存在且有效的 account_two_factor 不得被重建或清空");
+            assertEquals(enrollmentRowsBefore, snapshotQuery(c, "SELECT * FROM two_factor_enrollment ORDER BY account"),
+                    "冲突表里的已有行不得被改写或清理");
+            assertEquals(legacyBefore, snapshotBeforeV5Tables(c), "v4 旧表/回填数据不得被改动");
+            DialectSql.execute(c, "DROP TABLE two_factor_enrollment");
+        }
+
+        manager.bootstrap(db.dataSource());
+        try (Connection c = db.openConnection()) {
+            assertVersion(c, 5);
+            assertLatestStructure(SchemaInspector.capture(c, dialect));
+            assertAccountTwoFactorMarkerRow(c, LegacyFixtures.accountName(0));
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "重建后的待确认表应为空");
+            verifyManualLoginStatePreserved(c, profile);
+            verifyManualSkinBackfillPreserved(c, profile);
         }
     }
 
@@ -1584,6 +2044,8 @@ abstract class SchemaMigrationContract {
                 "properties", "qq_account", "registration_time", "bind_qq_account_time", "last_login_ip",
                 "last_change_nick_name_time", "previous_name"));
         columns.put("account_login_state", List.of("account", "last_login_ip", "last_login_time", "updated_at"));
+        columns.put("account_two_factor", List.of("account", "credential_id", "secret_ciphertext", "key_version",
+                "last_used_step", "created_at", "updated_at"));
         columns.put("data_version", List.of("id", "version"));
         columns.put("login_throttle", List.of("account", "window_start", "fail_count", "challenge_required",
                 "challenge_sent_at", "send_count", "send_window_start", "verified_until", "with_code_fail_count",
@@ -1594,6 +2056,8 @@ abstract class SchemaMigrationContract {
         columns.put("skin", List.of("id", "mc_uuid", "skin_uuid", "skin_img", "avatar", "properties"));
         columns.put("skin_library", List.of("id", "account", "skin_uuid", "file_hash", "variant", "skin_img",
                 "avatar", "properties", "created_at"));
+        columns.put("two_factor_enrollment", List.of("account", "credential_id", "secret_ciphertext", "key_version",
+                "expires_at", "created_at"));
         columns.put("user_config", List.of("id", "account", "auto_login_java", "auto_login_bedrock", "update_time"));
         return Collections.unmodifiableMap(columns);
     }
@@ -1602,12 +2066,14 @@ abstract class SchemaMigrationContract {
         Map<String, String> keys = new LinkedHashMap<>();
         keys.put("account", "id");
         keys.put("account_login_state", "account");
+        keys.put("account_two_factor", "account");
         keys.put("data_version", "id");
         keys.put("login_throttle", "account");
         keys.put("player_playtime", "account");
         keys.put("playtime_session", "session_id");
         keys.put("skin", "id");
         keys.put("skin_library", "id");
+        keys.put("two_factor_enrollment", "account");
         keys.put("user_config", "id");
         return Collections.unmodifiableMap(keys);
     }
@@ -1626,12 +2092,14 @@ abstract class SchemaMigrationContract {
     private static void assertKeyConstraints(SchemaInspector.SchemaSnapshot snapshot) {
         assertHasPrimaryKey(snapshot, "account", List.of("id"), "结构");
         assertHasPrimaryKey(snapshot, "account_login_state", List.of("account"), "结构");
+        assertHasPrimaryKey(snapshot, "account_two_factor", List.of("account"), "结构");
         assertHasPrimaryKey(snapshot, "data_version", List.of("id"), "结构");
         assertHasPrimaryKey(snapshot, "login_throttle", List.of("account"), "结构");
         assertHasPrimaryKey(snapshot, "player_playtime", List.of("account"), "结构");
         assertHasPrimaryKey(snapshot, "playtime_session", List.of("session_id"), "结构");
         assertHasPrimaryKey(snapshot, "skin", List.of("id"), "结构");
         assertHasPrimaryKey(snapshot, "skin_library", List.of("id"), "结构");
+        assertHasPrimaryKey(snapshot, "two_factor_enrollment", List.of("account"), "结构");
         assertHasPrimaryKey(snapshot, "user_config", List.of("id"), "结构");
 
         assertHasUniqueIndex(snapshot, "player_playtime", List.of("mc_uuid"), "结构");
@@ -1648,6 +2116,8 @@ abstract class SchemaMigrationContract {
         assertHasForeignKey(snapshot, "player_playtime", List.of("account"), "account", List.of("account"), "结构");
         assertHasForeignKey(snapshot, "playtime_session", List.of("account"), "account", List.of("account"), "结构");
         assertHasForeignKey(snapshot, "account_login_state", List.of("account"), "account", List.of("account"), "结构");
+        assertHasForeignKey(snapshot, "account_two_factor", List.of("account"), "account", List.of("account"), "结构");
+        assertHasForeignKey(snapshot, "two_factor_enrollment", List.of("account"), "account", List.of("account"), "结构");
         assertHasForeignKey(snapshot, "skin", List.of("mc_uuid"), "account", List.of("mc_uuid"), "结构");
         assertHasForeignKey(snapshot, "skin_library", List.of("account"), "account", List.of("account"), "结构");
         assertHasForeignKey(snapshot, "user_config", List.of("account"), "account", List.of("account"), "结构");
@@ -2068,6 +2538,22 @@ abstract class SchemaMigrationContract {
         manualBackfillLoginState(c, profile);
     }
 
+    /**
+     * data_version=4：v2/v3 已建并回填（带标记时间/自定义皮肤值）、skin.properties 已加列并完整回填，尚未建 v5 两表。
+     */
+    private static void createVersion4Database(Connection c, DatabaseDialect dialect, LegacyFixtures.Profile profile) throws SQLException {
+        createBaselineSchema(c, dialect);
+        LegacyFixtures.seedLegacy(c, dialect, profile);
+        createLatestTable(c, dialect, "data_version");
+        insertDataVersion(c, 4);
+        createLatestTable(c, dialect, "player_playtime");
+        createLatestTable(c, dialect, "playtime_session");
+        createLatestTable(c, dialect, "account_login_state");
+        manualBackfillLoginState(c, profile);
+        DialectSql.addSkinPropertiesColumn(c, dialect);
+        manualBackfillSkinProperties(c, profile);
+    }
+
     private static void insertDataVersion(Connection c, int version) throws SQLException {
         assertEquals(1, executeUpdate(c, "INSERT INTO data_version (id, version) VALUES (1, ?)", version));
     }
@@ -2128,6 +2614,104 @@ abstract class SchemaMigrationContract {
         assertEquals(profile.total(), queryInt(c, "SELECT COUNT(*) FROM account_login_state"), "除 v2 两表外其余迁移仍应完成");
     }
 
+    // ------------------------------------------------------------------ v5 标记行与读写工具
+
+    private static final String TWO_FACTOR_MARKER_CREDENTIAL = "11111111-2222-3333-4444-555555555555";
+    private static final String ENROLLMENT_MARKER_CREDENTIAL = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    private static byte[] twoFactorMarkerCiphertext() {
+        byte[] bytes = new byte[48];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) (0xA0 + i);
+        return bytes;
+    }
+
+    private static byte[] enrollmentMarkerCiphertext() {
+        return new byte[]{0x00, 0x01, 0x7f, (byte) 0x80, (byte) 0xff, 0x5a};
+    }
+
+    private static void insertAccountTwoFactorMarkerRow(Connection c, String account) throws SQLException {
+        assertEquals(1, insertAccountTwoFactor(c, account, TWO_FACTOR_MARKER_CREDENTIAL, twoFactorMarkerCiphertext(),
+                2, 3_000_000_001L, 1_765_000_000_001L, 1_765_000_000_002L), "插入 account_two_factor 标记行");
+    }
+
+    private static void insertTwoFactorEnrollmentMarkerRow(Connection c, String account) throws SQLException {
+        assertEquals(1, insertTwoFactorEnrollment(c, account, ENROLLMENT_MARKER_CREDENTIAL, enrollmentMarkerCiphertext(),
+                3, 1_765_000_600_000L, 1_765_000_000_003L), "插入 two_factor_enrollment 标记行");
+    }
+
+    private static void insertTwoFactorMarkerRows(Connection c, String account) throws SQLException {
+        insertAccountTwoFactorMarkerRow(c, account);
+        insertTwoFactorEnrollmentMarkerRow(c, account);
+    }
+
+    private static void assertAccountTwoFactorMarkerRow(Connection c, String account) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT credential_id, secret_ciphertext, key_version, last_used_step, created_at, updated_at FROM account_two_factor WHERE account = ?")) {
+            ps.setString(1, account);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next(), "account_two_factor 标记行应存在: " + account);
+                assertEquals(TWO_FACTOR_MARKER_CREDENTIAL, rs.getString(1));
+                assertArrayEquals(twoFactorMarkerCiphertext(), rs.getBytes(2));
+                assertEquals(2, rs.getInt(3));
+                assertEquals(3_000_000_001L, rs.getLong(4));
+                assertEquals(1_765_000_000_001L, rs.getLong(5));
+                assertEquals(1_765_000_000_002L, rs.getLong(6));
+                assertFalse(rs.next(), "account_two_factor 每个账号只应有一行: " + account);
+            }
+        }
+    }
+
+    private static void assertTwoFactorEnrollmentMarkerRow(Connection c, String account) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT credential_id, secret_ciphertext, key_version, expires_at, created_at FROM two_factor_enrollment WHERE account = ?")) {
+            ps.setString(1, account);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next(), "two_factor_enrollment 标记行应存在: " + account);
+                assertEquals(ENROLLMENT_MARKER_CREDENTIAL, rs.getString(1));
+                assertArrayEquals(enrollmentMarkerCiphertext(), rs.getBytes(2));
+                assertEquals(3, rs.getInt(3));
+                assertEquals(1_765_000_600_000L, rs.getLong(4));
+                assertEquals(1_765_000_000_003L, rs.getLong(5));
+                assertFalse(rs.next(), "two_factor_enrollment 每个账号只应有一行: " + account);
+            }
+        }
+    }
+
+    private static void assertTwoFactorMarkerRows(Connection c, String account) throws SQLException {
+        assertAccountTwoFactorMarkerRow(c, account);
+        assertTwoFactorEnrollmentMarkerRow(c, account);
+    }
+
+    private static int insertAccountTwoFactor(Connection c, String account, String credentialId, byte[] ciphertext,
+                                             int keyVersion, Long lastUsedStep, long createdAt, long updatedAt) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO account_two_factor (account, credential_id, secret_ciphertext, key_version, last_used_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, account);
+            ps.setString(2, credentialId);
+            ps.setBytes(3, ciphertext);
+            ps.setInt(4, keyVersion);
+            if (lastUsedStep == null) ps.setNull(5, Types.BIGINT);
+            else ps.setLong(5, lastUsedStep);
+            ps.setLong(6, createdAt);
+            ps.setLong(7, updatedAt);
+            return ps.executeUpdate();
+        }
+    }
+
+    private static int insertTwoFactorEnrollment(Connection c, String account, String credentialId, byte[] ciphertext,
+                                                int keyVersion, long expiresAt, long createdAt) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO two_factor_enrollment (account, credential_id, secret_ciphertext, key_version, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, account);
+            ps.setString(2, credentialId);
+            ps.setBytes(3, ciphertext);
+            ps.setInt(4, keyVersion);
+            ps.setLong(5, expiresAt);
+            ps.setLong(6, createdAt);
+            return ps.executeUpdate();
+        }
+    }
+
     // ------------------------------------------------------------------ 通用 JDBC 小工具
 
     private static DatabaseSchemaManager manager(DialectBackend db) {
@@ -2149,6 +2733,16 @@ abstract class SchemaMigrationContract {
             try (ResultSet rs = ps.executeQuery()) {
                 assertTrue(rs.next(), "查询无结果: " + sql);
                 return rs.getInt(1);
+            }
+        }
+    }
+
+    private static long queryLong(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            bind(ps, params);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next(), "查询无结果: " + sql);
+                return rs.getLong(1);
             }
         }
     }
@@ -2187,6 +2781,20 @@ abstract class SchemaMigrationContract {
         snapshot.put("skin(base columns)", snapshotQuery(c, "SELECT id, mc_uuid, skin_uuid, skin_img, avatar FROM skin ORDER BY id"));
         snapshot.put("skin_library", snapshotQuery(c, "SELECT * FROM skin_library ORDER BY id"));
         snapshot.put("user_config", snapshotQuery(c, "SELECT * FROM user_config ORDER BY id"));
+        return snapshot;
+    }
+
+    /**
+     * v2/v3/v4 阶段（v5 两表尚未创建时）全量快照：旧表投影 + 完整 skin + 登录态 + v2 表 + data_version。
+     * 不查询 v5 两表，因此也适用于 v3 冲突等尚未升到最新版本的用例。
+     */
+    private static Map<String, List<String>> snapshotBeforeV5Tables(Connection c) throws SQLException {
+        Map<String, List<String>> snapshot = new LinkedHashMap<>(snapshotLegacyUnchangedProjection(c));
+        snapshot.put("skin(full)", snapshotQuery(c, "SELECT * FROM skin ORDER BY id"));
+        snapshot.put("account_login_state", snapshotQuery(c, "SELECT * FROM account_login_state ORDER BY account"));
+        snapshot.put("player_playtime", snapshotQuery(c, "SELECT * FROM player_playtime ORDER BY account"));
+        snapshot.put("playtime_session", snapshotQuery(c, "SELECT * FROM playtime_session ORDER BY session_id"));
+        snapshot.put("data_version", snapshotQuery(c, "SELECT * FROM data_version ORDER BY id"));
         return snapshot;
     }
 

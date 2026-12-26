@@ -16,8 +16,12 @@ import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.AccountLoginStatePO;
+import xyz.apleax.ALogin.PO.AccountTwoFactorPO;
+import xyz.apleax.ALogin.PO.TwoFactorEnrollmentPO;
+import xyz.apleax.ALogin.SQL.Service.IAccountTwoFactorService;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.SQL.Service.IAccountLoginStateService;
+import xyz.apleax.ALogin.SQL.Service.ITwoFactorEnrollmentService;
 
 import java.io.Serializable;
 import java.lang.reflect.InvocationHandler;
@@ -27,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -74,11 +79,38 @@ final class TestAccountDb implements AutoCloseable {
                 updated_at BIGINT NOT NULL
             )
             """;
+    private static final String TWO_FACTOR_DDL = """
+            CREATE TABLE account_two_factor (
+                account VARCHAR(8) NOT NULL PRIMARY KEY,
+                credential_id VARCHAR(36) NOT NULL,
+                secret_ciphertext VARBINARY(256) NOT NULL,
+                key_version INT NOT NULL,
+                last_used_step BIGINT,
+                created_at BIGINT NOT NULL,
+                updated_at BIGINT NOT NULL
+            )
+            """;
+    private static final String ENROLLMENT_DDL = """
+            CREATE TABLE two_factor_enrollment (
+                account VARCHAR(8) NOT NULL PRIMARY KEY,
+                credential_id VARCHAR(36) NOT NULL,
+                secret_ciphertext VARBINARY(256) NOT NULL,
+                key_version INT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                created_at BIGINT NOT NULL
+            )
+            """;
 
     interface AccountMapper extends BaseMapper<AccountPO> {
     }
 
     interface AccountLoginStateMapper extends BaseMapper<AccountLoginStatePO> {
+    }
+
+    interface AccountTwoFactorMapper extends BaseMapper<AccountTwoFactorPO> {
+    }
+
+    interface TwoFactorEnrollmentMapper extends BaseMapper<TwoFactorEnrollmentPO> {
     }
 
     private final SqlSessionFactory factory;
@@ -97,12 +129,18 @@ final class TestAccountDb implements AutoCloseable {
                 new UnpooledDataSource("org.h2.Driver", url, "sa", "")));
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountPO.class);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountLoginStatePO.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountTwoFactorPO.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), TwoFactorEnrollmentPO.class);
         configuration.addMapper(AccountMapper.class);
         configuration.addMapper(AccountLoginStateMapper.class);
+        configuration.addMapper(AccountTwoFactorMapper.class);
+        configuration.addMapper(TwoFactorEnrollmentMapper.class);
         this.factory = new MybatisSqlSessionFactoryBuilder().build(configuration);
         try (SqlSession session = factory.openSession(true)) {
             session.getConnection().createStatement().execute(DDL);
             session.getConnection().createStatement().execute(LOGIN_STATE_DDL);
+            session.getConnection().createStatement().execute(TWO_FACTOR_DDL);
+            session.getConnection().createStatement().execute(ENROLLMENT_DDL);
         } catch (SQLException e) {
             throw new IllegalStateException("建表失败", e);
         }
@@ -120,6 +158,22 @@ final class TestAccountDb implements AutoCloseable {
 
     AccountLoginStateMapper loginStateMapper() {
         return session().getMapper(AccountLoginStateMapper.class);
+    }
+
+    AccountTwoFactorMapper twoFactorMapper() {
+        return session().getMapper(AccountTwoFactorMapper.class);
+    }
+
+    TwoFactorEnrollmentMapper enrollmentMapper() {
+        return session().getMapper(TwoFactorEnrollmentMapper.class);
+    }
+
+    AccountTwoFactorPO selectTwoFactor(String account) {
+        return twoFactorMapper().selectById(account);
+    }
+
+    TwoFactorEnrollmentPO selectEnrollment(String account) {
+        return enrollmentMapper().selectById(account);
     }
 
     void exec(String sql) {
@@ -243,6 +297,56 @@ final class TestAccountDb implements AutoCloseable {
         };
         return (IAccountLoginStateService) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{IAccountLoginStateService.class}, handler);
+    }
+
+    IAccountTwoFactorService twoFactorService() {
+        return crudService(IAccountTwoFactorService.class, twoFactorMapper(), AccountTwoFactorPO::getAccount,
+                "TestAccountTwoFactorService");
+    }
+
+    ITwoFactorEnrollmentService enrollmentService() {
+        return crudService(ITwoFactorEnrollmentService.class, enrollmentMapper(), TwoFactorEnrollmentPO::getAccount,
+                "TestTwoFactorEnrollmentService");
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T, S> S crudService(Class<S> serviceType, BaseMapper<T> mapper, Function<T, Object> idGetter, String label) {
+        InvocationHandler handler = (proxy, method, args) -> {
+            String name = method.getName();
+            switch (name) {
+                case "getById":
+                    return mapper.selectById((Serializable) args[0]);
+                case "save":
+                    return mapper.insert((T) args[0]) > 0;
+                case "saveOrUpdate": {
+                    T entity = (T) args[0];
+                    Object id = idGetter.apply(entity);
+                    if (id != null && mapper.selectById((Serializable) id) != null) return mapper.updateById(entity) > 0;
+                    return mapper.insert(entity) > 0;
+                }
+                case "update": {
+                    int rows = args.length == 2
+                            ? mapper.update((T) args[0], castWrapper(args[1]))
+                            : mapper.update(null, castWrapper(args[0]));
+                    return method.getReturnType() == boolean.class ? rows > 0 : rows;
+                }
+                case "removeById":
+                    return mapper.deleteById((Serializable) args[0]) > 0;
+                case "count":
+                    return mapper.selectCount(args == null || args.length == 0 ? null : castWrapper(args[0]));
+                case "getBaseMapper":
+                    return mapper;
+                case "toString":
+                    return label;
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "equals":
+                    return proxy == args[0];
+                default:
+                    throw new UnsupportedOperationException("测试夹具未实现: " + name);
+            }
+        };
+        return (S) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{serviceType}, handler);
     }
 
     private static void touch(AtomicInteger dbAccesses) {
