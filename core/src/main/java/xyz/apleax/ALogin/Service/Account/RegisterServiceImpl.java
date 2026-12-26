@@ -16,11 +16,9 @@ import xyz.apleax.ALogin.Enum.VerifyCodeType;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
-import xyz.apleax.ALogin.PO.LibreLoginPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
-import xyz.apleax.ALogin.SQL.Mapper.LibreLoginMapper;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
@@ -28,11 +26,6 @@ import xyz.apleax.ALogin.Util.RandomStringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
-import java.util.List;
 import java.util.UUID;
 
 import static xyz.apleax.ALogin.Util.VerifyCodeUtil.consumeVerifyCode;
@@ -50,15 +43,12 @@ import static xyz.apleax.ALogin.Util.VerifyCodeUtil.validateVerifyCode;
 public class RegisterServiceImpl {
     private static final int ACCOUNT_GEN_MAX_ATTEMPTS = 20;
     private static final String ALGORITHM_ARGON2 = "ARGON2";
-    private static final DateTimeFormatter JOINED_FORMATTER =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.SSS][.S]");
 
     private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
     private final EncryptorSelector selector;
-    private final LibreLoginMapper libreLoginMapper;
     private final PepperService pepper;
     private final Argon2Gate argon2Gate;
     private final LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
@@ -70,7 +60,6 @@ public class RegisterServiceImpl {
             @Inject("VerifyCode") LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
             EncryptorSelector selector,
-            @Ds("DataBase") LibreLoginMapper libreLoginMapper,
             PepperService pepper,
             Argon2Gate argon2Gate) {
         this.accountService = accountService;
@@ -79,17 +68,12 @@ public class RegisterServiceImpl {
         this.verifyCodeCache = verifyCodeCache;
         this.encryptor = encryptor;
         this.selector = selector;
-        this.libreLoginMapper = libreLoginMapper;
         this.pepper = pepper;
         this.argon2Gate = argon2Gate;
     }
 
     /**
-     * 注册：注册成功后返回账号
-     * <p>
-     * 红队 A#6（验证码两阶段）与 A#9（注册事务跨 Argon2）修复后的顺序：
-     * 入参校验 → 验证码<b>只校验不消费</b> → pepper secret → Argon2（含闸门等待，此时尚未访问数据库）
-     * → 查重/LibreLogin（事务从这里开始持有连接）→ 验证码<b>原子消费</b> → save。
+     * 注册：校验验证码并创建新账号。
      *
      * @param accountBO   账号信息
      * @param verify_code 验证码
@@ -193,11 +177,11 @@ public class RegisterServiceImpl {
     }
 
     /**
-     * 生成唯一 account，并从 LibreLogin 迁移历史数据（会访问数据库）。
-     * LibreLogin 表在全新部署中不存在，迁移失败不阻断注册。
+     * 生成唯一 account，并初始化默认身份：注册时间为当前秒级时间、昵称同账号、UUID 由账号派生。
      * <p>
-     * 密码哈希已由 {@link #register(AccountBO, String, String)} 在本方法之前完成（红队 A#9）。
+     * 密码哈希已由 {@link #register(AccountBO, String, String)} 在本方法之前完成。
      *
+     * @param accountBO 账号信息
      * @return 是否成功
      */
     private boolean populateIdentity(AccountBO accountBO) {
@@ -207,31 +191,10 @@ public class RegisterServiceImpl {
             return false;
         }
         accountBO.setAccount(account);
-
-        List<LibreLoginPO> libreLoginPOS;
-        try {
-            libreLoginPOS = libreLoginMapper.selectList(
-                    new LambdaQueryWrapper<LibreLoginPO>()
-                            .select(LibreLoginPO::getUuid, LibreLoginPO::getJoined, LibreLoginPO::getLastNickname)
-                            .eq(LibreLoginPO::getEmail, accountBO.getEmail())
-                            .orderByAsc(LibreLoginPO::getJoined));
-        } catch (RuntimeException e) {
-            log.warn("查询 LibreLogin 数据失败，跳过迁移，email={}: {}", accountBO.getEmail(), e.getMessage());
-            libreLoginPOS = List.of();
-        }
-        if (!libreLoginPOS.isEmpty()) {
-            LibreLoginPO first = libreLoginPOS.getFirst();
-            // LibreLogin 表中 joined 为 MySQL timestamp，转换为秒级时间戳
-            accountBO.setRegistrationTime(parseJoinedTimestamp(first.getJoined()));
-            accountBO.setMcUuid(first.getUuid());
-            accountBO.setNickName(first.getLastNickname());
-        } else {
-            accountBO.setRegistrationTime(System.currentTimeMillis() / 1000);
-            accountBO.setNickName(account);
-            // 基于账号生成固定 UUID
-            accountBO.setMcUuid(UUID.nameUUIDFromBytes(("Account:" + account)
-                    .getBytes(StandardCharsets.UTF_8)));
-        }
+        accountBO.setRegistrationTime(System.currentTimeMillis() / 1000);
+        accountBO.setNickName(account);
+        accountBO.setMcUuid(UUID.nameUUIDFromBytes(("Account:" + account)
+                .getBytes(StandardCharsets.UTF_8)));
         return true;
     }
 
@@ -264,24 +227,5 @@ public class RegisterServiceImpl {
                 if (state != null && state.startsWith("23")) return true;
             }
         return false;
-    }
-
-    /**
-     * 将 LibreLogin 表中 MySQL timestamp 格式的时间字符串转换为秒级时间戳。
-     *
-     * @param joined joined 字段，形如 "yyyy-MM-dd HH:mm:ss"
-     * @return 秒级时间戳，解析失败时返回当前时间戳
-     */
-    private Long parseJoinedTimestamp(String joined) {
-        if (joined == null || joined.isBlank()) return System.currentTimeMillis() / 1000;
-        try {
-            return LocalDateTime.parse(joined, JOINED_FORMATTER)
-                    .atZone(ZoneId.systemDefault())
-                    .toInstant()
-                    .getEpochSecond();
-        } catch (DateTimeParseException e) {
-            log.warn("Failed to parse LibreLogin joined time: {}", joined);
-            return System.currentTimeMillis() / 1000;
-        }
     }
 }

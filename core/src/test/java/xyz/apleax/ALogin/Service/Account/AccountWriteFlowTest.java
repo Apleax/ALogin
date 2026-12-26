@@ -20,7 +20,6 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
-import xyz.apleax.ALogin.SQL.Mapper.LibreLoginMapper;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.SQL.Service.ILoginThrottleService;
 import xyz.apleax.ALogin.Util.Encrypt.Argon2Encryptor;
@@ -30,6 +29,7 @@ import xyz.apleax.ALogin.Util.Encrypt.SHA256Encryptor;
 import xyz.apleax.ALogin.Util.VerifyCodeUtil;
 
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.Security;
 import java.time.Duration;
@@ -41,7 +41,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -87,7 +86,6 @@ class AccountWriteFlowTest {
     private final AtomicInteger dbAccesses = new AtomicInteger();
     private TestAccountDb db;
     private IAccountService accountService;
-    private LibreLoginMapper libreLoginMapper;
     private LoadingCache<String, AccountPO> accountCache;
     private LoadingCache<AccountIndexCache, String> accountIndexCache;
     private LoadingCache<VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
@@ -101,7 +99,6 @@ class AccountWriteFlowTest {
     void setUp() {
         db = new TestAccountDb();
         accountService = db.accountService(dbAccesses);
-        libreLoginMapper = libreLoginMapperWithoutTable();
 
         accountCache = Caffeine.newBuilder().maximumSize(32).build(db::selectByAccount);
         accountIndexCache = Caffeine.newBuilder().maximumSize(32).build(this::loadAccountIndex);
@@ -175,6 +172,30 @@ class AccountWriteFlowTest {
         assertNotNull(row);
         assertEquals("ARGON2", row.getAlgorithm());
         assertEquals(recorder.encrypt("Passw0rd!123", row.getSalt()), row.getPassword());
+    }
+
+    // ===== 注册身份初始化：无旧账号迁移，只生成默认身份 =====
+
+    @Test
+    void registerInitializesDefaultIdentity() {
+        disabledPepper();
+        RegisterServiceImpl service = registerService(new SHA256Encryptor());
+        String email = "identity1@test.local";
+        putCode(registerKey(email), "Ab3x");
+
+        long before = System.currentTimeMillis() / 1000;
+        String account = service.register(accountBO(email), "Ab3x", IP);
+        long after = System.currentTimeMillis() / 1000;
+
+        AccountPO row = db.selectByAccount(account);
+        assertNotNull(row);
+        assertTrue(account.matches("[1-9][0-9]{7}"), "账号应为 8 位数字且首位非 0");
+        assertEquals(account, row.getNickName(), "昵称默认为账号");
+        assertEquals(UUID.nameUUIDFromBytes(("Account:" + account).getBytes(StandardCharsets.UTF_8)),
+                row.getMcUuid(), "UUID 应由账号按固定规则派生");
+        assertTrue(row.getRegistrationTime() >= before && row.getRegistrationTime() <= after,
+                "注册时间应为当前秒级时间");
+        assertNull(row.getPepperVersion());
     }
 
     // ===== A#7：pepper 启用时强制 Argon2 =====
@@ -295,8 +316,8 @@ class AccountWriteFlowTest {
         ApiException error = assertThrows(ApiException.class,
                 () -> service.resetPassword("ghost1@test.local", "Ab3x", "NewPass!777"));
 
-        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(), "未知邮箱必须与验证码错误一致（404003）");
-        assertNotEquals(ErrorCode.EMAIL_NOT_REGISTERED, error.errorCode(), "不得再返回 404001 该邮箱未注册");
+        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(),
+                "未知邮箱必须与验证码错误一致（404003），不得再返回未注册专用码");
     }
 
     @Test
@@ -310,8 +331,8 @@ class AccountWriteFlowTest {
         ApiException error = assertThrows(ApiException.class,
                 () -> service.resetPassword(email, "Cd4y", "NewPass!777"));
 
-        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(), "update 0 行也必须按 404003 统一返回");
-        assertNotEquals(ErrorCode.EMAIL_NOT_REGISTERED, error.errorCode(), "不得再返回 404001 该邮箱未注册");
+        assertEquals(ErrorCode.VERIFY_CODE_INVALID, error.errorCode(),
+                "update 0 行也必须按 404003 统一返回，不得再返回未注册专用码");
         assertNull(verifyCodeCache.getIfPresent(resetKey(email)), "验证码按两阶段语义已被消费");
     }
 
@@ -336,7 +357,7 @@ class AccountWriteFlowTest {
 
     private RegisterServiceImpl registerService(PasswordEncryptor configured) {
         return new RegisterServiceImpl(accountService, accountCache, accountIndexCache, verifyCodeCache,
-                configured, selector, libreLoginMapper, currentPepper, gate);
+                configured, selector, currentPepper, gate);
     }
 
     private ResetPasswordServiceImpl resetService(PasswordEncryptor configured) {
@@ -395,20 +416,6 @@ class AccountWriteFlowTest {
         po.setRegistrationTime(System.currentTimeMillis() / 1000);
         po.setMcUuid(UUID.randomUUID());
         assertEquals(1, db.mapper().insert(po));
-    }
-
-    /**
-     * LibreLogin 表在单测库中不存在：selectList 返回空列表（生产里"表不存在"也是被 catch 的路径）
-     */
-    private LibreLoginMapper libreLoginMapperWithoutTable() {
-        return (LibreLoginMapper) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[]{LibreLoginMapper.class}, (proxy, method, args) -> switch (method.getName()) {
-                    case "selectList" -> List.of();
-                    case "toString" -> "TestLibreLoginMapper";
-                    case "hashCode" -> System.identityHashCode(proxy);
-                    case "equals" -> proxy == args[0];
-                    default -> throw new UnsupportedOperationException("测试夹具未实现: " + method.getName());
-                });
     }
 
     /**

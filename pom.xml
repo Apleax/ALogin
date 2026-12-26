@@ -31,7 +31,7 @@
 
     <!-- 依赖版本 -->
     <properties>
-        <revision>1.8.0</revision>
+        <revision>1.8.1</revision>
         <java.version>25</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
@@ -50,8 +50,6 @@
         <minestom.version>2026.12.07b-26.3</minestom.version>
         <adventure-text-minimessage.version>5.2.0</adventure-text-minimessage.version>
         <damibus.version>2.0.5</damibus.version>
-        <java-websocket-client.version>1.2</java-websocket-client.version>
-        <hutool-crypto.version>5.8.48</hutool-crypto.version>
         <zxing.version>3.6.0</zxing.version>
         <!-- R-07/B1-1 本地补丁：非上游发布版，必须先执行 libs/smart-http-common-patch/build.py
              安装到本地仓库；缺失时构建失败，不会静默回退到未打补丁的 2.5.22。 -->
@@ -111,11 +109,6 @@
                 <version>${bcpkix.version}</version>
             </dependency>
             <dependency>
-                <groupId>cn.hutool</groupId>
-                <artifactId>hutool-crypto</artifactId>
-                <version>${hutool-crypto.version}</version>
-            </dependency>
-            <dependency>
                 <groupId>org.mineskin</groupId>
                 <artifactId>java-client</artifactId>
                 <version>3.2.7</version>
@@ -134,11 +127,6 @@
                 <groupId>cn.dev33</groupId>
                 <artifactId>sa-token-solon-plugin</artifactId>
                 <version>${sa-token.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.noear</groupId>
-                <artifactId>java-websocket-ns</artifactId>
-                <version>${java-websocket-client.version}</version>
             </dependency>
             <!-- R-07/B1-1：smart-http-common 本地补丁版（PostInputStream.read 无进展递归 StackOverflowError）。
                  源码/构建脚本/已构建 jar 见 libs/smart-http-common-patch/；自定义版本号锁定，禁止回退上游 2.5.22。 -->

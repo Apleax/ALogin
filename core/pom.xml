@@ -88,11 +88,6 @@
             <groupId>org.noear</groupId>
             <artifactId>solon-security-vault</artifactId>
         </dependency>
-        <!-- hutool-crypto -->
-        <dependency>
-            <groupId>cn.hutool</groupId>
-            <artifactId>hutool-crypto</artifactId>
-        </dependency>
         <!-- 双因素验证绑定二维码（纯 Java 编码核心，无原生依赖） -->
         <dependency>
             <groupId>com.google.zxing</groupId>
@@ -116,11 +111,6 @@
         <dependency>
             <groupId>cn.dev33</groupId>
             <artifactId>sa-token-solon-plugin</artifactId>
-        </dependency>
-        <!-- WebSocket 客户端 -->
-        <dependency>
-            <groupId>org.noear</groupId>
-            <artifactId>java-websocket-ns</artifactId>
         </dependency>
         <!-- 测试 -->
         <dependency>

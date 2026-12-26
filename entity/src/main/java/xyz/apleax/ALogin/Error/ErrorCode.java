@@ -29,7 +29,6 @@ public enum ErrorCode {
     GAME_TOKEN_INVALID(401004, "会话已过期，请重新进入服务器"),
     CREDENTIAL_MISMATCH(401005, "%s或密码错误"),
     CLIENT_KEY_MISMATCH(401006, "密钥校验失败", 403),
-    LOGIN_FAILED(401007, "登录失败，请稍后再试"),
     ALGORITHM_UNAVAILABLE(401008, "该账号使用的加密算法已失效，请联系管理员"),
     LOGIN_TOKEN_INVALID(401009, "登录令牌已失效，无法绑定"),
     LOGIN_CREDENTIAL_MISSING(401010, "登录凭证缺失，请重新进入服务器"),
@@ -48,7 +47,6 @@ public enum ErrorCode {
     // B2-1 / A06：确认进服登录必须来自白名单 Origin 或 Sec-Fetch-Site: same-origin
     // （沿用项目约定：业务失败 HTTP 200 + body.code；仅 CLIENT_KEY_MISMATCH 使用 HTTP 403）
     CONFIRM_ORIGIN_REJECTED(403007, "请求来源校验失败"),
-    EMAIL_NOT_REGISTERED(404001, "该邮箱未注册"),
     ACCOUNT_NOT_FOUND(404002, "账号不存在"),
     VERIFY_CODE_INVALID(404003, "验证码错误"),
     PREMIUM_NOT_BOUND(404004, "该正版账号尚未绑定 ALogin 账号"),
