@@ -26,6 +26,7 @@ import xyz.apleax.ALogin.POJO.PremiumDeviceCode;
 import xyz.apleax.ALogin.POJO.PremiumFlowStatus;
 import xyz.apleax.ALogin.POJO.PremiumProfile;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
 import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
 import xyz.apleax.ALogin.Util.ClientIp;
@@ -61,19 +62,22 @@ public class PremiumServiceImpl implements LifecycleBean {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final UserConfigServiceImpl userConfigService;
+    private final AccountLoginStateService loginStateService;
 
     public PremiumServiceImpl(PremiumOAuthService oauthService,
                               PremiumAssertionService assertionService,
                               @Ds("DataBase") IAccountService accountService,
                               @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                               @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
-                              UserConfigServiceImpl userConfigService) {
+                              UserConfigServiceImpl userConfigService,
+                              AccountLoginStateService loginStateService) {
         this.oauthService = oauthService;
         this.assertionService = assertionService;
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.userConfigService = userConfigService;
+        this.loginStateService = loginStateService;
     }
 
     @Override
@@ -344,14 +348,19 @@ public class PremiumServiceImpl implements LifecycleBean {
                     && updatePremiumName(account, profile.name()))
                 log.info("正版名称变更已同步，account={}, premiumName={}", account, profile.name());
             if (ClientIp.isValid(realIp)) {
-                boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                        .set(AccountPO::getLastLoginIp, realIp)
-                        .eq(AccountPO::getAccount, account));
+                boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
                 if (!updated) {
                     log.error("更新最后登录 IP 失败，拒绝正版登录，account={}", account);
                     throw ApiException.of(ErrorCode.LOGIN_PERSIST_FAILED);
                 }
-                accountCache.invalidate(account);
+            } else {
+                try {
+                    if (!loginStateService.recordLoginWithoutIp(account, System.currentTimeMillis())) {
+                        log.warn("更新最后登录时间失败，account={}", account);
+                    }
+                } catch (RuntimeException e) {
+                    log.warn("更新最后登录时间异常，account={}: {}", account, e.getMessage());
+                }
             }
             // B5 DES-01 A：正版自动登录/一键登录统一走 game 键 AToken TTL 策略
             GameATokenPolicy.login(account);

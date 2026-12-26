@@ -18,6 +18,7 @@ import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.Handoff;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
 import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.Premium.PremiumAssertionService;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
@@ -45,19 +46,22 @@ public class BedrockServiceImpl {
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final UserConfigServiceImpl userConfigService;
     private final Cache<@NotNull String, Handoff> handoffCache;
+    private final AccountLoginStateService loginStateService;
 
     public BedrockServiceImpl(PremiumAssertionService assertionService,
                               @Ds("DataBase") IAccountService accountService,
                               @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                               @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
                               UserConfigServiceImpl userConfigService,
-                              @Inject("HandoffCache") Cache<@NotNull String, Handoff> handoffCache) {
+                              @Inject("HandoffCache") Cache<@NotNull String, Handoff> handoffCache,
+                              AccountLoginStateService loginStateService) {
         this.assertionService = assertionService;
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.userConfigService = userConfigService;
         this.handoffCache = handoffCache;
+        this.loginStateService = loginStateService;
     }
 
     /**
@@ -76,8 +80,21 @@ public class BedrockServiceImpl {
             updateBedrockName(account, name);
         // B5 DES-01：基岩合并到 game 键（Java/基岩同 game 互顶），并走统一的 game 键 AToken TTL 策略
         GameATokenPolicy.login(account);
+        recordLoginTimeWithoutIp(account);
         StpUtil.getTokenSession().set("loginMethod", AccountType.BEDROCK_XUID.getKey());
         return StpUtil.getTokenInfo().getTokenValue();
+    }
+
+    /**
+     * 记录成功登录时间（基岩免密登录由扩展代发，不写登录 IP）；时间字段非关键元数据，失败只告警
+     */
+    private void recordLoginTimeWithoutIp(String account) {
+        try {
+            if (!loginStateService.recordLoginWithoutIp(account, System.currentTimeMillis()))
+                log.warn("更新最后登录时间未命中账号，account={}", account);
+        } catch (RuntimeException e) {
+            log.warn("更新最后登录时间异常，account={}: {}", account, e.getMessage());
+        }
     }
 
     /**

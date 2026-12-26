@@ -41,6 +41,7 @@
         <HikariCP.version>7.1.0</HikariCP.version>
         <MySQL-Driver.version>26.7.0</MySQL-Driver.version>
         <SQLServer-Driver.version>13.2.1.jre11</SQLServer-Driver.version>
+        <SQLite-Driver.version>3.51.2.0</SQLite-Driver.version>
         <simple-java-mail>9.3.5</simple-java-mail>
         <sa-token.version>1.46.0</sa-token.version>
         <mapstruct-plus.version>1.5.2</mapstruct-plus.version>
@@ -87,6 +88,11 @@
                 <groupId>com.microsoft.sqlserver</groupId>
                 <artifactId>mssql-jdbc</artifactId>
                 <version>${SQLServer-Driver.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.xerial</groupId>
+                <artifactId>sqlite-jdbc</artifactId>
+                <version>${SQLite-Driver.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.simplejavamail</groupId>

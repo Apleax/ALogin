@@ -2,7 +2,6 @@ package xyz.apleax.ALogin.Service.Account;
 
 import cn.dev33.satoken.stp.SaTokenInfo;
 import cn.dev33.satoken.stp.StpUtil;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
@@ -18,7 +17,6 @@ import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
-import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
@@ -49,7 +47,6 @@ public class LoginServiceImpl {
     private static final String DUMMY_SALT = "0123456789abcdef0123456789abcdef";
     private static final String DUMMY_TARGET_HASH = "0".repeat(128);
 
-    private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
 
@@ -65,8 +62,9 @@ public class LoginServiceImpl {
 
     private final PepperUpgradeWriter pepperUpgradeWriter;
 
+    private final AccountLoginStateService loginStateService;
+
     public LoginServiceImpl(
-            @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
@@ -74,8 +72,8 @@ public class LoginServiceImpl {
             PepperService pepper,
             Argon2Gate argon2Gate,
             LoginThrottleService throttle,
-            PepperUpgradeWriter pepperUpgradeWriter) {
-        this.accountService = accountService;
+            PepperUpgradeWriter pepperUpgradeWriter,
+            AccountLoginStateService loginStateService) {
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
@@ -84,6 +82,7 @@ public class LoginServiceImpl {
         this.argon2Gate = argon2Gate;
         this.throttle = throttle;
         this.pepperUpgradeWriter = pepperUpgradeWriter;
+        this.loginStateService = loginStateService;
     }
 
     /**
@@ -95,8 +94,8 @@ public class LoginServiceImpl {
      * <p>
      * 刻意<b>不加</b> {@code @Transaction}（规格 §3.6/T0）：失败登录抛 {@link ApiException} 会被 Solon 事务回滚，
      * 导致限流计数类写入丢失；且事务从首次 DB 访问起持有连接直到方法结束，包含 Argon2（约 300ms）时
-     * 20 个连接会被打满（压测 c=50 出现 active=20/waiting=27 → 500001）。方法内独立的写入只有 lastLoginIp
-     * 与 pepper 升级两条单条 UPDATE，本身各自原子。
+     * 20 个连接会被打满（压测 c=50 出现 active=20/waiting=27 → 500001）。方法内独立的写入只有登录态表
+     * （account_login_state）与 pepper 升级两条单条写入，本身各自原子。
      */
     public SaTokenInfo login(LoginBO loginBO, String token) {
         if (loginBO == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
@@ -128,8 +127,9 @@ public class LoginServiceImpl {
 
         String currentLoginId = StpUtil.isLogin() ? StpUtil.getLoginIdAsString() : null;
         if (account.equals(currentLoginId)) {
-            String storedIp = accountPO.getLastLoginIp();
+            String storedIp = loginStateService.getLastLoginIp(account);
             if (storedIp != null && storedIp.equals(realIp) && device.getKey().equals(StpUtil.getLoginDeviceType())) {
+                recordLoginTimeWithoutIp(account, System.currentTimeMillis());
                 StpUtil.updateLastActiveToNow();
                 SaTokenInfo tokenInfo = StpUtil.getTokenInfo();
                 dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
@@ -209,19 +209,17 @@ public class LoginServiceImpl {
         if (loginBO.isInternalProxy()) {
             // 基岩版这次请求由 Geyser 扩展代发（internalProxy 只在 X-ALogin-Key 校验通过时由
             // Account.resolveDevice 置位，不是 VO 字段），因此 real_ip 是扩展所在机器而不是玩家：写进
-            // lastLoginIp 会污染数据，也会给"同 IP 复用当前会话"的免密快捷路径一个假判据，这里只记日志不落库。
+            // 写进 last_login_ip 会污染数据，也会给"同 IP 复用当前会话"的免密快捷路径一个假判据，这里只记日志不落 IP。
             // B5 DES-01 M2：基岩已合并到 game 键，且此分支的 accountType 是 EMAIL/ACCOUNT，不能按设备键或
             // loginMethod 推断，只能用该独立内部标记。
-            log.info("基岩版登录由扩展代发，跳过 lastLoginIp 更新，account={}, real_ip={}", account, realIp);
+            log.info("基岩版登录由扩展代发，跳过登录 IP 更新（仅记录登录时间），account={}, real_ip={}", account, realIp);
+            recordLoginTimeWithoutIp(account, System.currentTimeMillis());
         } else {
-            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                    .set(AccountPO::getLastLoginIp, realIp)
-                    .eq(AccountPO::getAccount, account));
+            boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
             if (!updated) {
                 log.error("更新最后登录 IP 失败，拒绝登录，account={}", account);
                 throw ApiException.of(ErrorCode.LOGIN_PERSIST_FAILED);
             }
-            accountCache.invalidate(account);
         }
 
         if (device == LoginDevice.GAME) {
@@ -238,6 +236,19 @@ public class LoginServiceImpl {
         // 本次登录刚生成的 token 随事件下发，避免下游按 account 反查"最后一个 token"取错端
         dispatchLoginEvent(account, token, tokenInfo.getTokenValue());
         return tokenInfo;
+    }
+
+    /**
+     * 记录登录时间但不动登录 IP；时间字段属于非关键元数据，写库失败只告警不阻断登录
+     */
+    private void recordLoginTimeWithoutIp(String account, long loginTime) {
+        try {
+            if (!loginStateService.recordLoginWithoutIp(account, loginTime)) {
+                log.warn("更新最后登录时间未命中账号，account={}", account);
+            }
+        } catch (RuntimeException e) {
+            log.warn("更新最后登录时间失败，account={}: {}", account, e.toString());
+        }
     }
 
     /**

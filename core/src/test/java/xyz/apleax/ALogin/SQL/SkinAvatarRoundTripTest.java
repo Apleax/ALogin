@@ -14,7 +14,9 @@ import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.Test;
 import xyz.apleax.ALogin.PO.SkinPO;
+import xyz.apleax.ALogin.POJO.GameProfile;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -22,12 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
- * skin.avatar 全链路回归测试：真实 H2 内存库 + MP 真实 SQL 生成 + BlobTypeHandler 双向读写。
+ * skin 表全链路回归测试：真实 H2 内存库 + MyBatis-Plus 真实 SQL 生成。
  * <p>
- * 覆盖两件事：新列能正常往返；以及生产写路径（SkinPersistenceService 同款 wrapper 显式 set）
- * 在头像贴图生成失败时能把 avatar 写回 NULL（避免皮肤已换、头像还是旧的）。
- *
- * @author Apleax
+ * 覆盖生产写路径（SkinPersistenceService 同款实体 patch + wrapper）：头像贴图生成失败时能把 avatar 写回 NULL，
+ * 同时 properties 通过 JacksonTypeHandler 正常写入。
  */
 class SkinAvatarRoundTripTest {
     interface SkinMapper extends BaseMapper<SkinPO> {
@@ -51,13 +51,15 @@ class SkinAvatarRoundTripTest {
                         mc_uuid VARCHAR(38) NOT NULL,
                         skin_uuid VARCHAR(38) NOT NULL,
                         skin_img BLOB NOT NULL,
-                        avatar BLOB
+                        avatar BLOB,
+                        properties VARCHAR(2000)
                     )""");
 
             SkinMapper mapper = session.getMapper(SkinMapper.class);
             UUID mcUuid = UUID.randomUUID();
             byte[] skinBytes = {1, 2, 3, 4, 5};
             byte[] avatarBytes = {9, 8, 7};
+            GameProfile.Property firstTexture = new GameProfile.Property("textures", "value-1", "signature-1");
 
             SkinPO inserted = new SkinPO();
             inserted.setId(1L);
@@ -65,26 +67,31 @@ class SkinAvatarRoundTripTest {
             inserted.setSkinUuid(UUID.randomUUID());
             inserted.setSkinImg(skinBytes);
             inserted.setAvatar(avatarBytes);
+            inserted.setProperties(List.of(firstTexture));
             assertEquals(1, mapper.insert(inserted));
 
             SkinPO loaded = mapper.selectById(1L);
             assertEquals(mcUuid, loaded.getMcUuid());
             assertArrayEquals(skinBytes, loaded.getSkinImg());
             assertArrayEquals(avatarBytes, loaded.getAvatar());
+            assertEquals(firstTexture, loaded.getProperties().getFirst());
 
-            // 生产写路径：wrapper 显式 set 三列，avatar 传 null（贴图生成失败）必须真的落 NULL
+            // 生产写路径：实体 patch（avatar/properties updateStrategy=ALWAYS）+ wrapper；avatar 传 null 必须真的落 NULL
             UUID newSkinUuid = UUID.randomUUID();
             byte[] newSkinBytes = {7, 7};
-            assertEquals(1, mapper.update(null, new LambdaUpdateWrapper<SkinPO>()
-                    .set(SkinPO::getSkinUuid, newSkinUuid)
-                    .set(SkinPO::getSkinImg, newSkinBytes)
-                    .set(SkinPO::getAvatar, null)
-                    .eq(SkinPO::getMcUuid, mcUuid)));
+            GameProfile.Property newTexture = new GameProfile.Property("textures", "value-2", "signature-2");
+            SkinPO patch = new SkinPO();
+            patch.setSkinUuid(newSkinUuid);
+            patch.setSkinImg(newSkinBytes);
+            patch.setAvatar(null);
+            patch.setProperties(List.of(newTexture));
+            assertEquals(1, mapper.update(patch, new LambdaUpdateWrapper<SkinPO>().eq(SkinPO::getMcUuid, mcUuid)));
 
             SkinPO reloaded = mapper.selectById(1L);
             assertEquals(newSkinUuid, reloaded.getSkinUuid());
             assertArrayEquals(newSkinBytes, reloaded.getSkinImg());
             assertNull(reloaded.getAvatar());
+            assertEquals(newTexture, reloaded.getProperties().getFirst());
         }
     }
 }

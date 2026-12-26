@@ -18,7 +18,5 @@ CREATE TABLE `login_throttle`
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_0900_ai_ci
 
--- 存量库迁移（本文件的建表语句只在"表不存在"时由应用启动自动执行，见 DataBaseConfig.initializeTable）：
--- 1.8.0 之前的库没有 login_throttle 表，应用启动会自动创建；若应用使用的数据库账号没有 DDL 权限，请手工执行上面的 CREATE TABLE。
--- account 表新增的 pepper_version 列不会自动添加（表已存在时跳过），必须手工 ALTER，见 docs/升级说明-登录限流与Pepper-1.8.0.md。
--- SQL Server：按升级说明处理，本仓库不交付 SQL Server DDL。
+-- 本文件是最新完整结构，只对"表不存在"时由启动建表执行（见 DatabaseSchemaManager.initializeTables）；
+-- 1.8.0 之前的库没有 login_throttle、pepper_version 等结构时，按 docs/升级说明-登录限流与Pepper-1.8.0.md 的 1.8.0 基线升级处理。

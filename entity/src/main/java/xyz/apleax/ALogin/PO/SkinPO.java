@@ -4,12 +4,16 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
+import com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import org.apache.ibatis.type.BlobTypeHandler;
+import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.TypeHandler.BytesTypeHandler;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -40,12 +44,17 @@ public class SkinPO {
     /**
      * 皮肤文件
      */
-    @TableField(typeHandler = BlobTypeHandler.class)
+    @TableField(typeHandler = BytesTypeHandler.class)
     private byte[] skinImg;
     /**
      * 头像贴图缓存：16×8 PNG（左 8×8 头部正面 + 右 8×8 帽子层正面），由 {@link #skinImg} 生成；
      * 为空时读路径现场生成（见 AvatarRenderer）
      */
-    @TableField(typeHandler = BlobTypeHandler.class)
+    @TableField(typeHandler = BytesTypeHandler.class, updateStrategy = FieldStrategy.ALWAYS)
     private byte[] avatar;
+    /**
+     * 当前皮肤 textures 的 value/signature（原 account.properties）
+     */
+    @TableField(typeHandler = JacksonTypeHandler.class, updateStrategy = FieldStrategy.ALWAYS)
+    private List<GameProfile.Property> properties;
 }

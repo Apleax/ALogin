@@ -13,8 +13,8 @@ import xyz.apleax.ALogin.PO.LoginThrottlePO;
  * <p>
  * 这里所有写操作都是<b>单条带守卫的条件原子 UPDATE</b>，不从 Java 侧读旧值再覆盖写：
  * 登录限流会被同一账号/同一 IP 的并发请求同时命中，先查后写会丢计数、重复发信。
- * 语句只使用 MySQL 8 / SQL Server / H2(MySQL 模式) 都支持的通用子集（无 ON DUPLICATE KEY、无函数），
- * 因此 SQLite 等其它方言也不会因语法差异失效。
+ * 语句只使用 MySQL 8 / SQL Server / SQLite / H2(MySQL 模式) 都支持的通用子集：
+ * 布尔列用 0/1 字面量（T-SQL 不支持 TRUE/FALSE），无 ON DUPLICATE KEY、无函数。
  *
  * @author Apleax
  */
@@ -49,7 +49,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
             INSERT INTO login_throttle
                 (account, window_start, fail_count, challenge_required, send_count,
                  with_code_fail_count, last_fail_ip, updated_at)
-            VALUES (#{account}, #{now}, 1, FALSE, 0, 0, #{ip}, #{now})
+            VALUES (#{account}, #{now}, 1, 0, 0, 0, #{ip}, #{now})
             """)
     int insertFirstFailure(@Param("account") String account,
                            @Param("now") long now,
@@ -60,9 +60,9 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
      */
     @Update("""
             UPDATE login_throttle
-               SET challenge_required = TRUE, updated_at = #{now}
+               SET challenge_required = 1, updated_at = #{now}
              WHERE account = #{account}
-               AND challenge_required = FALSE
+               AND challenge_required = 0
                AND (locked_until IS NULL OR locked_until <= #{now})
             """)
     int markChallengeRequired(@Param("account") String account, @Param("now") long now);
@@ -73,7 +73,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
      */
     @Update("""
             UPDATE login_throttle
-               SET locked_until = #{lockedUntil}, challenge_required = FALSE, updated_at = #{now}
+               SET locked_until = #{lockedUntil}, challenge_required = 0, updated_at = #{now}
              WHERE account = #{account}
                AND fail_count >= #{threshold}
                AND (locked_until IS NULL OR locked_until <= #{now})
@@ -90,7 +90,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
             UPDATE login_throttle
                SET with_code_fail_count = with_code_fail_count + 1, updated_at = #{now}
              WHERE account = #{account}
-               AND challenge_required = TRUE
+               AND challenge_required = 1
                AND verified_until > #{now}
                AND (locked_until IS NULL OR locked_until <= #{now})
             """)
@@ -101,7 +101,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
      */
     @Update("""
             UPDATE login_throttle
-               SET locked_until = #{lockedUntil}, challenge_required = FALSE, updated_at = #{now}
+               SET locked_until = #{lockedUntil}, challenge_required = 0, updated_at = #{now}
              WHERE account = #{account}
                AND with_code_fail_count >= #{threshold}
                AND (locked_until IS NULL OR locked_until <= #{now})
@@ -118,7 +118,7 @@ public interface LoginThrottleMapper extends BaseMapper<LoginThrottlePO> {
             UPDATE login_throttle
                SET verified_until = #{verifiedUntil}, with_code_fail_count = 0, updated_at = #{now}
              WHERE account = #{account}
-               AND challenge_required = TRUE
+               AND challenge_required = 1
                AND (locked_until IS NULL OR locked_until <= #{now})
             """)
     int markChallengeVerified(@Param("account") String account,

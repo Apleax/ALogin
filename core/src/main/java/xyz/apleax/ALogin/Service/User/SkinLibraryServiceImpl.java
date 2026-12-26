@@ -50,6 +50,7 @@ public class SkinLibraryServiceImpl {
     private final SkinPersistenceService skinPersistenceService;
     private final AvatarServiceImpl avatarService;
     private final AvatarDefaultProvider defaultProvider;
+    private final SkinPropertiesService skinPropertiesService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final Cache<@NotNull String, byte[]> renderCache;
     /**
@@ -62,6 +63,7 @@ public class SkinLibraryServiceImpl {
                                   @Inject SkinPersistenceService skinPersistenceService,
                                   @Inject AvatarServiceImpl avatarService,
                                   @Inject AvatarDefaultProvider defaultProvider,
+                                  @Inject SkinPropertiesService skinPropertiesService,
                                   @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                                   @Inject("AvatarRenderCache") Cache<@NotNull String, byte[]> renderCache) {
         this.skinLibraryService = skinLibraryService;
@@ -69,6 +71,7 @@ public class SkinLibraryServiceImpl {
         this.skinPersistenceService = skinPersistenceService;
         this.avatarService = avatarService;
         this.defaultProvider = defaultProvider;
+        this.skinPropertiesService = skinPropertiesService;
         this.accountCache = accountCache;
         this.renderCache = renderCache;
     }
@@ -108,9 +111,9 @@ public class SkinLibraryServiceImpl {
             AccountPO accountPO = accountCache.get(account);
             if (accountPO == null || accountPO.getMcUuid() == null)
                 throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
-            skinPersistenceService.writeSkinAndAccount(account, accountPO.getMcUuid(), item.getSkinUuid(),
+            skinPersistenceService.writeSkin(accountPO.getMcUuid(), item.getSkinUuid(),
                     item.getSkinImg(), item.getAvatar(), item.getProperties());
-            accountCache.invalidate(account);
+            skinPropertiesService.invalidate(accountPO.getMcUuid());
             avatarService.invalidate(accountPO.getMcUuid());
             return true;
         } finally {

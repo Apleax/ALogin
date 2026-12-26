@@ -149,7 +149,7 @@ public class Account {
      *    （login_throttle）会随异常一起回滚，401005/401012 的计数丢失，§8.1#3 必挂；
      * 2) 连接从首次 DB 访问起被持有到控制器返回，包含约 300ms 的 Argon2，正是 §3.6 压测 c=50 时
      *    20 个连接被打满 → 500001 的成因。
-     * 登录路径只有 lastLoginIp 与 pepper 升级两条独立单条 UPDATE，不需要跨语句原子性。
+     * 登录路径只有登录态表（account_login_state）与 pepper 升级两条独立单条写入，不需要跨语句原子性。
      */
     @SaIgnore
     @Mapping(path = "/Login", method = MethodType.POST,

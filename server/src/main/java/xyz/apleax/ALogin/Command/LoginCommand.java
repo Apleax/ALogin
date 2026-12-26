@@ -2,7 +2,6 @@ package xyz.apleax.ALogin.Command;
 
 import cn.dev33.satoken.context.mock.SaTokenContextMockUtil;
 import cn.dev33.satoken.stp.StpUtil;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import net.minestom.server.MinecraftServer;
@@ -20,7 +19,6 @@ import org.noear.solon.annotation.Condition;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.bean.LifecycleBean;
-import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Config.PermissionProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
@@ -29,8 +27,8 @@ import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.PremiumAssertion;
-import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
 import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.Account.LoginServiceImpl;
 import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
@@ -70,7 +68,7 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final Map<UUID, Long> lastAttempts = new ConcurrentHashMap<>();
 
     private final PremiumAssertionService assertionService;
-    private final IAccountService accountService;
+    private final AccountLoginStateService loginStateService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
@@ -80,8 +78,7 @@ public class LoginCommand extends Command implements LifecycleBean {
     private final LoginThrottleService throttle;
     private final PepperUpgradeWriter pepperUpgradeWriter;
 
-    public LoginCommand(@Ds("DataBase") IAccountService accountService,
-                        @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
+    public LoginCommand(@Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                         @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
                         @Inject("Algorithm") PasswordEncryptor encryptor,
                         EncryptorSelector selector,
@@ -90,10 +87,11 @@ public class LoginCommand extends Command implements LifecycleBean {
                         LoginThrottleService throttle,
                         PepperUpgradeWriter pepperUpgradeWriter,
                         PremiumAssertionService assertionService,
-                        PermissionService permissionService) {
+                        PermissionService permissionService,
+                        AccountLoginStateService loginStateService) {
         super("login", "l");
         this.assertionService = assertionService;
-        this.accountService = accountService;
+        this.loginStateService = loginStateService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.encryptor = encryptor;
@@ -236,11 +234,8 @@ public class LoginCommand extends Command implements LifecycleBean {
             GameATokenPolicy.login(account);
             StpUtil.getTokenSession().set("loginMethod", AccountType.EMAIL.getKey());
             // realIp 已在验密前计算（限流 IP 冷却用），此处直接复用
-            boolean updated = accountService.update((new LambdaUpdateWrapper<AccountPO>()
-                    .set(AccountPO::getLastLoginIp, realIp)
-                    .eq(AccountPO::getAccount, account)));
-            if (updated) accountCache.invalidate(account);
-            else log.debug("最后登录 IP 无变化或更新失败，account={}", account);
+            boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
+            if (!updated) log.debug("最后登录 IP 或登录时间更新失败，account={}", account);
             // 首次绑定：本次会话是正版时把正版 UUID 写入该账号（无断言则不触发）
             PremiumAssertion assertion = assertionService.get(player.getUuid());
             if (assertion != null) Dami.bus().send("PremiumBind", Map.of("account", account,

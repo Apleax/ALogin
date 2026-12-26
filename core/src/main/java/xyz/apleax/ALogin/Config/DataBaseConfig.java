@@ -8,16 +8,17 @@ import org.noear.solon.annotation.Configuration;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.core.bean.LifecycleBean;
-import org.noear.solon.core.util.ResourceUtil;
 import org.noear.solon.vault.VaultUtils;
+import xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
 import xyz.apleax.ALogin.Util.VaultCoderImpl;
 
 import javax.sql.DataSource;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
 
 /**
  * 数据库启动配置：构建 {@link DataSource}、初始化数据表、引导 Vault 加密。
@@ -98,7 +99,13 @@ public class DataBaseConfig implements LifecycleBean {
             ds.setLeakDetectionThreshold(60_000);
         }
         preheatedDataSource = ds;
-        initializeTable(ds, choose);
+        try {
+            new DatabaseSchemaManager(choose).bootstrap(ds);
+        } catch (RuntimeException e) {
+            ds.close();
+            log.error("数据库结构初始化或迁移失败，中止启动: {}", e.getMessage());
+            throw e;
+        }
         return ds;
     }
 
@@ -127,17 +134,17 @@ public class DataBaseConfig implements LifecycleBean {
     private String buildJdbcUrl(DatabaseProperties dbProps, String choose) {
         String jdbc = dbProps.jdbc();
         if (jdbc != null && !jdbc.isEmpty()) return jdbc;
-        String prefix = "jdbc:" + choose + "://";
         return switch (choose) {
-            case "mysql" -> prefix + dbProps.host() + ":" + portOrDefault(dbProps.port(), 3306)
+            case "mysql" -> "jdbc:mysql://" + dbProps.host() + ":" + portOrDefault(dbProps.port(), 3306)
                     + "/" + dbProps.database()
                     + "?useUnicode=true&characterEncoding=utf8&autoReconnect=true"
                     // allowMultiQueries 支持 initializeTable 执行含多条语句的 .sql 脚本
                     + "&rewriteBatchedStatements=true&allowMultiQueries=true";
-            case "sqlserver" -> prefix + dbProps.host() + ":" + portOrDefault(dbProps.port(), 1433)
+            case "sqlserver" -> "jdbc:sqlserver://" + dbProps.host() + ":" + portOrDefault(dbProps.port(), 1433)
                     + ";databaseName=" + dbProps.database()
                     + ";encrypt=false;trustServerCertificate=true";
-            case "sqlite" -> prefix + resolveSqlitePath(dbProps);
+            // sqlite-jdbc 的 URL 形态是 jdbc:sqlite:<文件路径或 :memory:>，不能加 //（会被当成路径前缀导致 Windows/相对路径不可用）
+            case "sqlite" -> sqliteJdbcUrl(dbProps.path());
             default -> throw new IllegalArgumentException("Unsupported database type: " + choose);
         };
     }
@@ -152,10 +159,26 @@ public class DataBaseConfig implements LifecycleBean {
     /**
      * SQLite 库文件路径：未显式配置 path 时，生成至工作目录下的 DataBase/ALogin.db。
      */
-    private String resolveSqlitePath(DatabaseProperties dbProps) {
-        String path = dbProps.path();
-        if (path != null && !path.isBlank()) return path;
-        return System.getProperty("user.dir") + File.separator + "DataBase" + File.separator + "ALogin.db";
+    static String sqliteJdbcUrl(String path) {
+        String resolved = path != null && !path.isBlank()
+                ? path.trim()
+                : System.getProperty("user.dir") + File.separator + "DataBase" + File.separator + "ALogin.db";
+        ensureSqliteParentDirectory(resolved);
+        return "jdbc:sqlite:" + resolved;
+    }
+
+    /**
+     * sqlite-jdbc 不会自动创建库文件的父目录；仅对文件路径建目录，:memory: 与 SQLite URI 形式不处理。
+     */
+    private static void ensureSqliteParentDirectory(String path) {
+        if (":memory:".equalsIgnoreCase(path) || path.startsWith("file:")) return;
+        Path parent = Path.of(path).toAbsolutePath().normalize().getParent();
+        if (parent == null) return;
+        try {
+            Files.createDirectories(parent);
+        } catch (IOException e) {
+            throw new IllegalStateException("无法创建 SQLite 数据库目录: " + parent, e);
+        }
     }
 
     private void preheatDataSource(HikariDataSource dataSource) {
@@ -177,27 +200,6 @@ public class DataBaseConfig implements LifecycleBean {
                     conn.close();
                 } catch (Exception ignored) {
                 }
-        }
-    }
-
-    private void initializeTable(HikariDataSource dataSource, String choose) {
-        try (Connection connection = dataSource.getConnection()) {
-            for (String resource : ResourceUtil.scanResources("classpath:SQL/" + choose + "/*")) {
-                String name = resource.substring(resource.lastIndexOf("/") + 1, resource.lastIndexOf("."));
-                boolean tableExists;
-                try (ResultSet rs = connection.getMetaData().getTables(connection.getCatalog(), null, name, new String[]{"TABLE"})) {
-                    tableExists = rs.next();
-                }
-                if (tableExists) continue;
-                String sql = ResourceUtil.getResourceAsString(resource);
-                try (Statement statement = connection.createStatement()) {
-                    statement.execute(sql);
-                }
-                log.info("Initialize {} table of {}", name, choose);
-            }
-        } catch (Exception e) {
-            log.error("Failed to initialize table, abort startup", e);
-            throw new IllegalStateException("数据库表初始化失败: " + e.getMessage(), e);
         }
     }
 

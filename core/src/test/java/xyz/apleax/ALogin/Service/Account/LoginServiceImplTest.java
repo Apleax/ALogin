@@ -18,6 +18,7 @@ import xyz.apleax.ALogin.Config.VerifyCodeRateLimitProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.AccountLoginStatePO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
 import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
@@ -33,6 +34,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -62,6 +64,7 @@ class LoginServiceImplTest {
     private LoadingCache<AccountIndexCache, String> accountIndexCache;
     private PepperService pepper;
     private LoginServiceImpl service;
+    private AccountLoginStateService loginStateService;
 
     private Boolean originalConcurrent;
     private Boolean originalShare;
@@ -139,8 +142,9 @@ class LoginServiceImplTest {
         LoginThrottleService throttle = new LoginThrottleService(null, new LoginThrottleProperties(), accountCache,
                 ipThrottleCache, ipSendQuotaCache, verifyCodeCache, quotaService);
         PepperUpgradeWriter writer = new PepperUpgradeWriter(accountService, accountCache);
-        service = new LoginServiceImpl(accountService, accountCache, accountIndexCache, fakeArgon2, selector,
-                pepper, gate, throttle, writer);
+        loginStateService = new AccountLoginStateService(db.loginStateService());
+        service = new LoginServiceImpl(accountCache, accountIndexCache, fakeArgon2, selector,
+                pepper, gate, throttle, writer, loginStateService);
     }
 
     @AfterEach
@@ -165,8 +169,12 @@ class LoginServiceImplTest {
 
         SaTokenInfo info = service.login(bo, null);
 
-        assertNull(db.selectByAccount("b5m20001").getLastLoginIp(),
+        AccountLoginStatePO state = db.selectLoginState("b5m20001");
+        assertNotNull(state, "内部代发登录也应创建登录态行");
+        assertNull(state.getLastLoginIp(),
                 "内部密钥代发的基岩表单登录不得把扩展机 IP 写进 last_login_ip");
+        assertNotNull(state.getLastLoginTime(), "每次成功登录都应写 last_login_time");
+        assertNull(db.selectLegacyLastLoginIp("b5m20001"), "旧 account.last_login_ip 不再写入");
         assertEquals("game", info.getLoginDeviceType());
         assertNear("game tokenTimeout", 86_400L, info.getTokenTimeout());
         assertNear("game tokenActiveTimeout", 86_400L, info.getTokenActiveTimeout());
@@ -188,8 +196,9 @@ class LoginServiceImplTest {
         bedrock.setInternalProxy(true);
         SaTokenInfo gameInfo = service.login(bedrock, null);
 
-        assertEquals("10.0.0.9", db.selectByAccount("b5m20002").getLastLoginIp(),
+        assertEquals("10.0.0.9", db.selectLoginState("b5m20002").getLastLoginIp(),
                 "异地登录场景：即使旧 web 会话被 logout，internalProxy 登录也不得写入扩展机 IP");
+        assertTrue(db.selectLoginState("b5m20002").getLastLoginTime() > 0, "内部代发登录仍更新最后登录时间");
         assertEquals("game", gameInfo.getLoginDeviceType());
         assertNear("game tokenActiveTimeout", 86_400L, gameInfo.getTokenActiveTimeout());
         assertNull(StpUtil.getLoginIdByToken(webInfo.getTokenValue()), "既有异地登录行为不变：旧 web 会话被 logout");
@@ -206,8 +215,12 @@ class LoginServiceImplTest {
 
         SaTokenInfo info = service.login(bo, null);
 
-        assertEquals("203.0.113.31", db.selectByAccount("b5m20003").getLastLoginIp(),
+        AccountLoginStatePO state = db.selectLoginState("b5m20003");
+        assertNotNull(state);
+        assertEquals("203.0.113.31", state.getLastLoginIp(),
                 "非内部代发的 game 登录（临时 Token/login 指令/正版）仍正常记录玩家 IP");
+        assertNotNull(state.getLastLoginTime(), "成功登录写 last_login_time");
+        assertNull(db.selectLegacyLastLoginIp("b5m20003"), "新代码不再写旧 account.last_login_ip");
         assertEquals("game", info.getLoginDeviceType());
         assertNear("game tokenTimeout", 86_400L, info.getTokenTimeout());
         assertNear("game tokenActiveTimeout", 86_400L, info.getTokenActiveTimeout());
@@ -223,7 +236,9 @@ class LoginServiceImplTest {
 
         SaTokenInfo info = service.login(bo, null);
 
-        assertEquals("203.0.113.41", db.selectByAccount("b5m20004").getLastLoginIp());
+        AccountLoginStatePO state = db.selectLoginState("b5m20004");
+        assertEquals("203.0.113.41", state.getLastLoginIp());
+        assertNotNull(state.getLastLoginTime());
         assertEquals("web_pc", info.getLoginDeviceType());
         assertNear("web_pc tokenTimeout", GLOBAL_WEB_TIMEOUT, info.getTokenTimeout());
         assertNear("web_pc tokenActiveTimeout", GLOBAL_WEB_ACTIVE_TIMEOUT, info.getTokenActiveTimeout());
@@ -237,10 +252,50 @@ class LoginServiceImplTest {
 
         SaTokenInfo info = service.login(bo, null);
 
-        assertEquals("203.0.113.42", db.selectByAccount("b5m20005").getLastLoginIp());
+        assertEquals("203.0.113.42", db.selectLoginState("b5m20005").getLastLoginIp());
         assertEquals("web_mobile", info.getLoginDeviceType());
         assertNear("web_mobile tokenTimeout", GLOBAL_WEB_TIMEOUT, info.getTokenTimeout());
         assertNear("web_mobile tokenActiveTimeout", GLOBAL_WEB_ACTIVE_TIMEOUT, info.getTokenActiveTimeout());
+    }
+
+    @Test
+    void loginUpdatesLoginStateWithoutInvalidatingAccountCache() {
+        insertAccount("b5m20008", "b5-cache@test.local", "10.0.0.1");
+        AccountPO cachedBefore = accountCache.get("b5m20008");
+        assertNotNull(cachedBefore);
+        long before = System.currentTimeMillis();
+
+        LoginBO bo = passwordLogin("b5-cache@test.local", "203.0.113.60");
+        service.login(bo, null);
+
+        long after = System.currentTimeMillis();
+        assertSame(cachedBefore, accountCache.get("b5m20008"),
+                "登录只写 account_login_state，不得使 AccountCache 失效重载");
+        AccountLoginStatePO state = db.selectLoginState("b5m20008");
+        assertEquals("203.0.113.60", state.getLastLoginIp());
+        assertTrue(state.getLastLoginTime() >= before && state.getLastLoginTime() <= after,
+                "last_login_time 应为本次成功登录的毫秒时间戳");
+        assertEquals("10.0.0.1", db.selectLegacyLastLoginIp("b5m20008"), "旧列保留原值不再更新");
+    }
+
+    @Test
+    void sameIpSameDeviceReuseUpdatesLastLoginTimeOnly() {
+        insertAccount("b5m20009", "b5-reuse@test.local", null);
+        LoginBO first = passwordLogin("b5-reuse@test.local", "203.0.113.70");
+        SaTokenInfo firstInfo = service.login(first, null);
+        AccountPO cached = accountCache.get("b5m20009");
+        assertNotNull(cached);
+
+        // 把已有登录时间改成旧值，验证复用快捷路径仍会把它更新到当前时间
+        db.exec("UPDATE account_login_state SET last_login_time = 1000 WHERE account = 'b5m20009'");
+        long beforeReuse = System.currentTimeMillis();
+        SaTokenInfo secondInfo = service.login(passwordLogin("b5-reuse@test.local", "203.0.113.70"), null);
+
+        assertSame(cached, accountCache.get("b5m20009"), "同 IP 复用不写账号表、不失效 AccountCache");
+        assertEquals(firstInfo.getTokenValue(), secondInfo.getTokenValue(), "同账号同 IP 同设备复用当前会话");
+        AccountLoginStatePO state = db.selectLoginState("b5m20009");
+        assertEquals("203.0.113.70", state.getLastLoginIp());
+        assertTrue(state.getLastLoginTime() >= beforeReuse, "复用快捷路径也要更新 last_login_time");
     }
 
     @Test
@@ -319,8 +374,12 @@ class LoginServiceImplTest {
         po.setAlgorithm("ARGON2");
         po.setRegistrationTime(System.currentTimeMillis() / 1000);
         po.setMcUuid(UUID.randomUUID());
-        po.setLastLoginIp(lastLoginIp);
         assertEquals(1, db.mapper().insert(po));
+        if (lastLoginIp != null) {
+            // 模拟 1.8.0 老库：旧列有值，且已由 v3 回填到 account_login_state
+            db.exec("UPDATE account SET last_login_ip = '" + lastLoginIp + "' WHERE account = '" + account + "'");
+            db.insertLoginState(account, lastLoginIp, null);
+        }
         assertNotNull(db.selectByAccount(account));
     }
 

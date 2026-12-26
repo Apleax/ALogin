@@ -99,6 +99,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final MineSkinClient skinsClient;
     private final SkinPersistenceService skinPersistenceService;
+    private final SkinPropertiesService skinPropertiesService;
     private final SkinStatusServiceImpl skinStatusService;
     private final AvatarServiceImpl avatarService;
     private final ISkinLibraryService skinLibraryService;
@@ -108,6 +109,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject MineSkinClient skinsClient,
             @Inject SkinPersistenceService skinPersistenceService,
+            @Inject SkinPropertiesService skinPropertiesService,
             @Inject SkinStatusServiceImpl skinStatusService,
             @Inject AvatarServiceImpl avatarService,
             @Inject ISkinLibraryService skinLibraryService,
@@ -115,6 +117,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
         this.accountCache = accountCache;
         this.skinsClient = skinsClient;
         this.skinPersistenceService = skinPersistenceService;
+        this.skinPropertiesService = skinPropertiesService;
         this.skinStatusService = skinStatusService;
         this.avatarService = avatarService;
         this.skinLibraryService = skinLibraryService;
@@ -240,9 +243,11 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                 long libraryId = writeLibraryWithRetry(account, mcUuid, skinUuid, fileHash,
                         variant, skinData, avatarSheet, properties, firstUpload);
 
-                accountCache.invalidate(account);
-                // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像
-                if (firstUpload) avatarService.invalidate(mcUuid);
+                // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像与皮肤属性缓存
+                if (firstUpload) {
+                    avatarService.invalidate(mcUuid);
+                    skinPropertiesService.invalidate(mcUuid);
+                }
                 skinStatusService.markSuccess(account, libraryId);
                 log.debug("皮肤已加入衣柜，用户: {}，条目: {}，首次应用: {}", account, libraryId, firstUpload);
             } catch (SkinProcessException e) {

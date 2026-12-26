@@ -15,8 +15,11 @@ import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import xyz.apleax.ALogin.PO.AccountPO;
+import xyz.apleax.ALogin.PO.AccountLoginStatePO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.SQL.Service.IAccountLoginStateService;
 
+import java.io.Serializable;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.sql.SQLException;
@@ -24,6 +27,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * 单测共享夹具：真实 H2（MySQL 模式）+ MyBatis-Plus 的 {@code account} 表，
@@ -61,8 +66,19 @@ final class TestAccountDb implements AutoCloseable {
                 previous_name VARCHAR(32)
             )
             """;
+    private static final String LOGIN_STATE_DDL = """
+            CREATE TABLE account_login_state (
+                account VARCHAR(8) NOT NULL PRIMARY KEY,
+                last_login_ip VARCHAR(100),
+                last_login_time BIGINT,
+                updated_at BIGINT NOT NULL
+            )
+            """;
 
     interface AccountMapper extends BaseMapper<AccountPO> {
+    }
+
+    interface AccountLoginStateMapper extends BaseMapper<AccountLoginStatePO> {
     }
 
     private final SqlSessionFactory factory;
@@ -80,10 +96,13 @@ final class TestAccountDb implements AutoCloseable {
         configuration.setEnvironment(new Environment("test", new JdbcTransactionFactory(),
                 new UnpooledDataSource("org.h2.Driver", url, "sa", "")));
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountPO.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountLoginStatePO.class);
         configuration.addMapper(AccountMapper.class);
+        configuration.addMapper(AccountLoginStateMapper.class);
         this.factory = new MybatisSqlSessionFactoryBuilder().build(configuration);
         try (SqlSession session = factory.openSession(true)) {
             session.getConnection().createStatement().execute(DDL);
+            session.getConnection().createStatement().execute(LOGIN_STATE_DDL);
         } catch (SQLException e) {
             throw new IllegalStateException("建表失败", e);
         }
@@ -97,6 +116,10 @@ final class TestAccountDb implements AutoCloseable {
 
     AccountMapper mapper() {
         return session().getMapper(AccountMapper.class);
+    }
+
+    AccountLoginStateMapper loginStateMapper() {
+        return session().getMapper(AccountLoginStateMapper.class);
     }
 
     void exec(String sql) {
@@ -117,6 +140,34 @@ final class TestAccountDb implements AutoCloseable {
 
     long accountCount() {
         return mapper().selectCount(new LambdaQueryWrapper<AccountPO>());
+    }
+
+    AccountLoginStatePO selectLoginState(String account) {
+        return loginStateMapper().selectById(account);
+    }
+
+    void insertLoginState(String account, String lastLoginIp, Long lastLoginTime) {
+        AccountLoginStatePO state = new AccountLoginStatePO();
+        state.setAccount(account);
+        state.setLastLoginIp(lastLoginIp);
+        state.setLastLoginTime(lastLoginTime);
+        state.setUpdatedAt(System.currentTimeMillis());
+        assertEquals(1, loginStateMapper().insert(state));
+    }
+
+    /**
+     * 读取旧 account 表中的 last_login_ip 原值（新代码不应再写该列）
+     */
+    String selectLegacyLastLoginIp(String account) {
+        try (java.sql.PreparedStatement ps = session().getConnection()
+                .prepareStatement("SELECT last_login_ip FROM account WHERE account = ?")) {
+            ps.setString(1, account);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("查询旧 last_login_ip 失败", e);
+        }
     }
 
     /**
@@ -158,6 +209,40 @@ final class TestAccountDb implements AutoCloseable {
         };
         return (IAccountService) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{IAccountService.class}, handler);
+    }
+
+    /**
+     * 把登录态表包装成 {@link IAccountLoginStateService}（只实现单测需要的读写路径）。
+     */
+    IAccountLoginStateService loginStateService() {
+        InvocationHandler handler = (proxy, method, args) -> {
+            String name = method.getName();
+            switch (name) {
+                case "update": {
+                    int rows = loginStateMapper().update(args.length == 2 ? (AccountLoginStatePO) args[0] : null,
+                            castWrapper(args[args.length - 1]));
+                    return method.getReturnType() == boolean.class ? rows > 0 : rows;
+                }
+                case "save":
+                    return loginStateMapper().insert((AccountLoginStatePO) args[0]) > 0;
+                case "getOne":
+                    return loginStateMapper().selectOne(castWrapper(args[0]));
+                case "getById":
+                    return loginStateMapper().selectById((Serializable) args[0]);
+                case "getBaseMapper":
+                    return loginStateMapper();
+                case "toString":
+                    return "TestAccountLoginStateService";
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "equals":
+                    return proxy == args[0];
+                default:
+                    throw new UnsupportedOperationException("测试夹具未实现: " + name);
+            }
+        };
+        return (IAccountLoginStateService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{IAccountLoginStateService.class}, handler);
     }
 
     private static void touch(AtomicInteger dbAccesses) {

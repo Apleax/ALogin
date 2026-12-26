@@ -2,24 +2,21 @@ package xyz.apleax.ALogin.Service.User;
 
 import cn.dev33.satoken.exception.NotLoginException;
 import cn.dev33.satoken.stp.StpUtil;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
-import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.GameProfile;
-import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
 import xyz.apleax.ALogin.Util.ClientIp;
 
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -31,17 +28,20 @@ import java.util.List;
 @Managed
 @DamiTopic("user")
 public class GameProfileServiceImpl {
-    private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
+    private final AccountLoginStateService loginStateService;
+    private final SkinPropertiesService skinPropertiesService;
 
     public GameProfileServiceImpl(
-            @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
-            @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache) {
-        this.accountService = accountService;
+            @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
+            @Inject AccountLoginStateService loginStateService,
+            @Inject SkinPropertiesService skinPropertiesService) {
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
+        this.loginStateService = loginStateService;
+        this.skinPropertiesService = skinPropertiesService;
     }
 
     public GameProfile GameProfile(String token, String uuid, String playerIp, String resolvedIp) {
@@ -60,8 +60,7 @@ public class GameProfileServiceImpl {
         accountPO = accountCache.get(account);
         if (accountPO == null) throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
         if (token != null && !token.isBlank()) updateLastLoginIp(account, playerIp, resolvedIp);
-        List<GameProfile.Property> properties = accountPO.getProperties();
-        if (properties == null) properties = Collections.emptyList();
+        List<GameProfile.Property> properties = skinPropertiesService.get(accountPO.getMcUuid());
         return new GameProfile(
                 accountPO.getMcUuid(),
                 accountPO.getNickName(),
@@ -88,11 +87,8 @@ public class GameProfileServiceImpl {
             return;
         }
         try {
-            boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                    .set(AccountPO::getLastLoginIp, ip)
-                    .eq(AccountPO::getAccount, account));
-            if (updated) accountCache.invalidate(account);
-            else log.warn("更新最后登录 IP 失败，account={}", account);
+            if (!loginStateService.updateLastLoginIp(account, ip))
+                log.warn("更新最后登录 IP 失败，account={}", account);
         } catch (Exception e) {
             log.warn("更新最后登录 IP 异常，account={}: {}", account, e.getMessage());
         }

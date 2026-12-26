@@ -4,14 +4,11 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
-import com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import xyz.apleax.ALogin.POJO.GameProfile;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 
-import java.util.List;
 import java.util.UUID;
 
 /**
@@ -42,10 +39,6 @@ public class AccountPO {
      */
     private Integer pepperVersion;
     /**
-     * 用户头像存储路径
-     */
-    private String avatar;
-    /**
      * 绑定qq时间
      */
     private Long bindQqAccountTime;
@@ -58,11 +51,6 @@ public class AccountPO {
      */
     @TableField(typeHandler = UuidTypeHandler.class)
     private UUID mcUuid;
-    /**
-     * 玩家档案
-     */
-    @TableField(typeHandler = JacksonTypeHandler.class)
-    private List<GameProfile.Property> properties;
     /**
      * 昵称
      */
@@ -83,10 +71,6 @@ public class AccountPO {
      * 盐值
      */
     private String salt;
-    /**
-     * 最后登录IP
-     */
-    private String lastLoginIp;
     /**
      * 最后修改昵称时间
      */
