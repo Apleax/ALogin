@@ -31,7 +31,7 @@
 
     <!-- 依赖版本 -->
     <properties>
-        <revision>1.7.0</revision>
+        <revision>1.8.1</revision>
         <java.version>25</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
@@ -41,6 +41,7 @@
         <HikariCP.version>7.1.0</HikariCP.version>
         <MySQL-Driver.version>26.7.0</MySQL-Driver.version>
         <SQLServer-Driver.version>13.2.1.jre11</SQLServer-Driver.version>
+        <SQLite-Driver.version>3.51.2.0</SQLite-Driver.version>
         <simple-java-mail>9.3.5</simple-java-mail>
         <sa-token.version>1.46.0</sa-token.version>
         <mapstruct-plus.version>1.5.2</mapstruct-plus.version>
@@ -49,8 +50,9 @@
         <minestom.version>2026.12.07b-26.3</minestom.version>
         <adventure-text-minimessage.version>5.2.0</adventure-text-minimessage.version>
         <damibus.version>2.0.5</damibus.version>
-        <java-websocket-client.version>1.2</java-websocket-client.version>
-        <hutool-crypto.version>5.8.48</hutool-crypto.version>
+        <!-- R-07/B1-1 本地补丁：非上游发布版，必须先执行 libs/smart-http-common-patch/build.py
+             安装到本地仓库；缺失时构建失败，不会静默回退到未打补丁的 2.5.22。 -->
+        <smart-http-common.version>2.5.22-alogin.1</smart-http-common.version>
     </properties>
 
     <dependencyManagement>
@@ -86,6 +88,11 @@
                 <version>${SQLServer-Driver.version}</version>
             </dependency>
             <dependency>
+                <groupId>org.xerial</groupId>
+                <artifactId>sqlite-jdbc</artifactId>
+                <version>${SQLite-Driver.version}</version>
+            </dependency>
+            <dependency>
                 <groupId>org.simplejavamail</groupId>
                 <artifactId>simple-java-mail</artifactId>
                 <version>${simple-java-mail}</version>
@@ -99,11 +106,6 @@
                 <groupId>org.bouncycastle</groupId>
                 <artifactId>bcprov-jdk18on</artifactId>
                 <version>${bcpkix.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>cn.hutool</groupId>
-                <artifactId>hutool-crypto</artifactId>
-                <version>${hutool-crypto.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.mineskin</groupId>
@@ -125,10 +127,12 @@
                 <artifactId>sa-token-solon-plugin</artifactId>
                 <version>${sa-token.version}</version>
             </dependency>
+            <!-- R-07/B1-1：smart-http-common 本地补丁版（PostInputStream.read 无进展递归 StackOverflowError）。
+                 源码/构建脚本/已构建 jar 见 libs/smart-http-common-patch/；自定义版本号锁定，禁止回退上游 2.5.22。 -->
             <dependency>
                 <groupId>org.noear</groupId>
-                <artifactId>java-websocket-ns</artifactId>
-                <version>${java-websocket-client.version}</version>
+                <artifactId>smart-http-common</artifactId>
+                <version>${smart-http-common.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.google.code.gson</groupId>

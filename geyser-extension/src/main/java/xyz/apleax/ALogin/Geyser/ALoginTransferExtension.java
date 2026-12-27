@@ -63,10 +63,15 @@ public class ALoginTransferExtension implements Extension {
     }
 
     /**
-     * 游戏侧: 断线后清理未完成的票据消费
+     * 断线清理: 登录侧丢弃该连接未完成的动态码验证状态, 游戏侧清理未完成的票据消费
      */
     @Subscribe
     public void onSessionDisconnect(SessionDisconnectEvent event) {
+        LoginFlow loginFlow = loginFlow();
+        if (loginFlow != null) {
+            guard("handle SessionDisconnectEvent", () -> loginFlow.onSessionDisconnect(event));
+            return;
+        }
         GameFlow flow = gameFlow();
         if (flow == null) return;
         guard("handle SessionDisconnectEvent", () -> flow.onSessionDisconnect(event));

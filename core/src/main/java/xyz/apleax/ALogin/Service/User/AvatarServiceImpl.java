@@ -8,7 +8,6 @@ import org.noear.dami2.solon.annotation.DamiTopic;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
-import xyz.apleax.ALogin.Config.CaffeineConfig;
 import xyz.apleax.ALogin.PO.SkinPO;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
@@ -16,7 +15,6 @@ import xyz.apleax.ALogin.Util.AvatarCacheKeys;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
  * 玩家头像：按 mcUuid 取皮肤并渲染头部正面。
@@ -33,29 +31,22 @@ import java.util.concurrent.atomic.AtomicLongArray;
 @Managed
 @DamiTopic("user")
 public class AvatarServiceImpl {
-    /**
-     * 版本号分段数：按 mcUuid 散列到固定槽位，槽位共享只会多失效、不会串图
-     */
-    private static final int VERSION_STRIPES = 1024;
-
     private final ISkinService skinService;
     private final AvatarDefaultProvider defaultProvider;
     private final Cache<@NotNull String, byte[]> renderCache;
     /**
-     * 各玩家当前的缓存版本号
+     * 各玩家当前的缓存版本号与负缓存（Dami provider 可能有多个实例，必须共用同一份状态）
      */
-    private final AtomicLongArray versions = new AtomicLongArray(VERSION_STRIPES);
-    /**
-     * 已知"没有皮肤行"的玩家：短 TTL，避免每次请求都查库
-     */
-    private final Cache<@NotNull String, Boolean> missCache = CaffeineConfig.avatarMissCache();
+    private final AvatarCacheState cacheState;
 
     public AvatarServiceImpl(@Ds("DataBase") ISkinService skinService,
                              AvatarDefaultProvider defaultProvider,
-                             @Inject("AvatarRenderCache") Cache<@NotNull String, byte[]> renderCache) {
+                             @Inject("AvatarRenderCache") Cache<@NotNull String, byte[]> renderCache,
+                             @Inject AvatarCacheState cacheState) {
         this.skinService = skinService;
         this.defaultProvider = defaultProvider;
         this.renderCache = renderCache;
+        this.cacheState = cacheState;
     }
 
     /**
@@ -69,19 +60,18 @@ public class AvatarServiceImpl {
         int side = AvatarRenderer.clampSize(size);
         UUID mcUuid = UuidTypeHandler.parse(uuid);
         if (mcUuid != null) {
-            long version = versions.get(stripeOf(mcUuid));
+            long version = cacheState.currentVersion(mcUuid);
             String cacheKey = AvatarCacheKeys.of(mcUuid, version, side, overlay);
             byte[] cached = renderCache.getIfPresent(cacheKey);
             if (cached != null) return cached;
 
-            String missKey = AvatarCacheKeys.ofMiss(mcUuid, version);
-            if (missCache.getIfPresent(missKey) != null) return defaultProvider.load(side);
+            if (cacheState.isKnownMissing(mcUuid, version)) return defaultProvider.load(side);
 
             SkinPO skin = skinService.getOne(new LambdaQueryWrapper<SkinPO>()
                     .select(SkinPO::getId, SkinPO::getAvatar)
                     .eq(SkinPO::getMcUuid, mcUuid));
             if (skin == null) {
-                missCache.put(missKey, Boolean.TRUE);
+                cacheState.markMissing(mcUuid, version);
                 return defaultProvider.load(side);
             }
             byte[] sheet = skin.getAvatar();
@@ -110,14 +100,7 @@ public class AvatarServiceImpl {
      */
     public void invalidate(UUID mcUuid) {
         if (mcUuid == null) return;
-        versions.incrementAndGet(stripeOf(mcUuid));
+        cacheState.invalidate(mcUuid);
         AvatarCacheKeys.invalidate(renderCache, mcUuid);
-    }
-
-    /**
-     * 取该玩家版本号所在的固定槽位
-     */
-    private static int stripeOf(UUID mcUuid) {
-        return Math.floorMod(mcUuid.hashCode(), VERSION_STRIPES);
     }
 }

@@ -29,18 +29,24 @@ public enum ErrorCode {
     GAME_TOKEN_INVALID(401004, "会话已过期，请重新进入服务器"),
     CREDENTIAL_MISMATCH(401005, "%s或密码错误"),
     CLIENT_KEY_MISMATCH(401006, "密钥校验失败", 403),
-    LOGIN_FAILED(401007, "登录失败，请稍后再试"),
     ALGORITHM_UNAVAILABLE(401008, "该账号使用的加密算法已失效，请联系管理员"),
     LOGIN_TOKEN_INVALID(401009, "登录令牌已失效，无法绑定"),
     LOGIN_CREDENTIAL_MISSING(401010, "登录凭证缺失，请重新进入服务器"),
     BEDROCK_HANDOFF_TOKEN_INVALID(401011, "登录令牌已失效，请重新登录"),
+    LOGIN_CHALLENGE_REQUIRED(401012, "请输入邮箱验证码"),
+    PEPPER_VERSION_EXPIRED(401014, "你已长时间未登录，请先重置密码"),
+    TWO_FACTOR_REQUIRED(401015, "请输入动态令牌"),
+    TWO_FACTOR_INVALID(401016, "动态令牌错误或已失效"),
+    CURRENT_PASSWORD_INVALID(401017, "当前密码错误"),
     PERMISSION_DENIED(403001, "你没有这个权限"),
     GROUP_DENIED(403002, "你没有这个权限组"),
     PERMISSION_WRITE_DISABLED(403003, "权限写入未开启"),
     PERMISSION_NODES_EMPTY(403004, "没有需要变更的权限节点"),
     PERMISSION_CHANGE_FAILED(403005, "权限变更失败：%s"),
     AUTO_LOGIN_DISABLED(403006, "该账号已关闭自动登录"),
-    EMAIL_NOT_REGISTERED(404001, "该邮箱未注册"),
+    // B2-1 / A06：确认进服登录必须来自白名单 Origin 或 Sec-Fetch-Site: same-origin
+    // （沿用项目约定：业务失败 HTTP 200 + body.code；仅 CLIENT_KEY_MISMATCH 使用 HTTP 403）
+    CONFIRM_ORIGIN_REJECTED(403007, "请求来源校验失败"),
     ACCOUNT_NOT_FOUND(404002, "账号不存在"),
     VERIFY_CODE_INVALID(404003, "验证码错误"),
     PREMIUM_NOT_BOUND(404004, "该正版账号尚未绑定 ALogin 账号"),
@@ -68,6 +74,10 @@ public enum ErrorCode {
     SKIN_LIBRARY_NOT_FOUND(404011, "衣柜条目不存在或无权限"),
     BEDROCK_HANDOFF_NOT_FOUND(404012, "登录交接票据不存在或已过期，请从登录服重新进入"),
     VERIFY_CODE_FREQUENT(429001, "获取失败"),
+    LOGIN_LOCKED(429002, "账号已锁定，请 %d 分钟后重试"),
+    LOGIN_IP_THROTTLED(429003, "操作过于频繁，请 %d 分钟后重试"),
+    LOGIN_BUSY(429004, "登录请求过多，请稍后再试"),
+    TWO_FACTOR_THROTTLED(429005, "动态令牌尝试过多，请 %d 分钟后重试"),
     INTERNAL_ERROR(500001, "服务器内部错误"),
     REGISTER_FAILED(500002, "注册失败，请稍后再试"),
     UPDATE_FAILED(500003, "更新失败，请稍后再试"),
@@ -102,7 +112,8 @@ public enum ErrorCode {
     PREMIUM_AUTH_FAILED(503026, "微软账号授权失败，请重试"),
     PREMIUM_FLOW_TIMEOUT(503027, "授权超时，请重新发起"),
     PREMIUM_FLOW_CANCELLED(503028, "授权已取消，请重新发起"),
-    PREMIUM_FLOW_FAILED(503029, "授权服务异常，请重试");
+    PREMIUM_FLOW_FAILED(503029, "授权服务异常，请重试"),
+    TWO_FACTOR_UNAVAILABLE(503030, "双因素验证服务暂不可用，请稍后重试");
 
     /**
      * 业务码

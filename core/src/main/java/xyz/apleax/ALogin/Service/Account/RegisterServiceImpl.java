@@ -16,24 +16,20 @@ import xyz.apleax.ALogin.Enum.VerifyCodeType;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
-import xyz.apleax.ALogin.PO.LibreLoginPO;
 import xyz.apleax.ALogin.POJO.AccountIndexCache;
 import xyz.apleax.ALogin.POJO.VerifyCodeKey;
-import xyz.apleax.ALogin.SQL.Mapper.LibreLoginMapper;
+import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
-import java.util.List;
 import java.util.UUID;
 
-import static xyz.apleax.ALogin.Util.VerifyCodeUtil.checkVerifyCode;
+import static xyz.apleax.ALogin.Util.VerifyCodeUtil.consumeVerifyCode;
+import static xyz.apleax.ALogin.Util.VerifyCodeUtil.validateVerifyCode;
 
 /**
  * 注册服务
@@ -46,30 +42,38 @@ import static xyz.apleax.ALogin.Util.VerifyCodeUtil.checkVerifyCode;
 @DamiTopic("account")
 public class RegisterServiceImpl {
     private static final int ACCOUNT_GEN_MAX_ATTEMPTS = 20;
-    private static final DateTimeFormatter JOINED_FORMATTER =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.SSS][.S]");
+    private static final String ALGORITHM_ARGON2 = "ARGON2";
 
     private final IAccountService accountService;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final PasswordEncryptor encryptor;
-    private final LibreLoginMapper libreLoginMapper;
+    private final EncryptorSelector selector;
+    private final PepperService pepper;
+    private final Argon2Gate argon2Gate;
+    private final LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache;
 
     public RegisterServiceImpl(
             @Ds("DataBase") IAccountService accountService,
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
+            @Inject("VerifyCode") LoadingCache<@NotNull VerifyCodeKey, VerifyCodePOJO> verifyCodeCache,
             @Inject("Algorithm") PasswordEncryptor encryptor,
-            @Ds("DataBase") LibreLoginMapper libreLoginMapper) {
+            EncryptorSelector selector,
+            PepperService pepper,
+            Argon2Gate argon2Gate) {
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
+        this.verifyCodeCache = verifyCodeCache;
         this.encryptor = encryptor;
-        this.libreLoginMapper = libreLoginMapper;
+        this.selector = selector;
+        this.pepper = pepper;
+        this.argon2Gate = argon2Gate;
     }
 
     /**
-     * 注册：注册成功后返回账号
+     * 注册：校验验证码并创建新账号。
      *
      * @param accountBO   账号信息
      * @param verify_code 验证码
@@ -85,14 +89,55 @@ public class RegisterServiceImpl {
         if (accountBO.getPassword() == null || accountBO.getPassword().isEmpty())
             throw ApiException.of(ErrorCode.PASSWORD_EMPTY);
 
-        if (checkVerifyCode(new VerifyCodeKey(email, VerifyCodeType.REGISTER), verify_code))
+        VerifyCodeKey verifyCodeKey = new VerifyCodeKey(email, VerifyCodeType.REGISTER);
+        // 两阶段消费第 1 步：只校验不消费（红队 A#6）——后续 429004/DB 冲突等失败不应把码吃掉
+        if (validateVerifyCode(verifyCodeCache, verifyCodeKey, verify_code))
             throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
 
+        // 红队 A#7：pepper 启用时新密码必须用 Argon2（带 secret），不能沿用配置里的 SHA 系默认算法
+        PasswordEncryptor hasher = selectHasher();
+
+        // 新账号若启用 pepper：用 current secret 计算哈希并记录版本；关闭时保持 pepper_version=NULL
+        int pepperVersion = -1;
+        byte[] pepperSecret = null;
+        if (pepper.enabled()) {
+            int currentVersion = pepper.current();
+            byte[] secret = pepper.secret(currentVersion);
+            if (secret == null) {
+                log.warn("pepper current 版本 {} 的 secret 缺失，本次注册不写 pepper，email={}", currentVersion, email);
+            } else {
+                pepperVersion = currentVersion;
+                pepperSecret = secret;
+            }
+        }
+
+        // 红队 A#9：Argon2（闸门排队最长 5s + 哈希约 300ms）必须在首次 DB 访问之前完成，
+        // 否则 @Transaction 会从第一次查库起把连接持有到哈希结束。
+        // 残留窗口：pepper.current()/secret() 在 180 天清理到期时会内部查一次 COUNT（见 PepperService），
+        // 属低频管理动作，无法完全排除（已在交付报告标注）。
+        String salt = RandomStringUtils.generateLowerUpper(32);
+        String rawPassword = accountBO.getPassword();
+        byte[] hashSecret = pepperSecret;
+        String hashed = hashSecret == null
+                ? argon2Gate.call(() -> hasher.encrypt(rawPassword, salt))
+                : argon2Gate.call(() -> hasher.encrypt(rawPassword, salt, hashSecret));
+        accountBO.setPassword(hashed);
+        accountBO.setSalt(salt);
+        accountBO.setAlgorithm(hasher.algorithmName());
+
+        // ===== 以下才开始访问数据库（事务连接从第一次查库起持有） =====
         String existing = accountIndexCache.get(new AccountIndexCache(AccountType.EMAIL, email));
         if (existing != null) throw ApiException.of(ErrorCode.EMAIL_TAKEN);
 
-        if (!populateAccount(accountBO)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
+        if (!populateIdentity(accountBO)) throw ApiException.of(ErrorCode.REGISTER_FAILED);
         AccountPO accountPO = BOtoPOConvert.INSTANCE.registerBOToAccountPO(accountBO);
+        if (pepperVersion > 0) accountPO.setPepperVersion(pepperVersion);
+
+        // 两阶段消费第 2 步：所有易失败步骤已过，save 前原子消费；并发双花/已用 → 404003 且不落库
+        if (!consumeVerifyCode(verifyCodeCache, verifyCodeKey, verify_code)) {
+            log.warn("注册验证码在提交前已被消费（并发或重复使用），email={}", email);
+            throw ApiException.of(ErrorCode.VERIFY_CODE_INVALID);
+        }
 
         try {
             if (!accountService.save(accountPO)) {
@@ -117,49 +162,39 @@ public class RegisterServiceImpl {
     }
 
     /**
-     * 组装账号数据：生成唯一 account、从 LibreLogin 迁移历史数据、加密密码。
-     * LibreLogin 表在全新部署中不存在，迁移失败不阻断注册。
+     * 红队 A#7：pepper 启用时新密码哈希固定使用 Argon2（三参会真正套用 secret）；
+     * 未注册 Argon2 时按现有 {@code ALGORITHM_UNAVAILABLE} 语义失败，避免写出
+     * “algorithm=SHA256 但 pepper_version=current” 的无效组合。
+     */
+    private PasswordEncryptor selectHasher() {
+        if (!pepper.enabled()) return encryptor;
+        PasswordEncryptor argon2 = selector.select(ALGORITHM_ARGON2);
+        if (argon2 == null) {
+            log.error("pepper 已启用但 Argon2 加密器未注册，拒绝写入新密码哈希");
+            throw ApiException.of(ErrorCode.ALGORITHM_UNAVAILABLE);
+        }
+        return argon2;
+    }
+
+    /**
+     * 生成唯一 account，并初始化默认身份：注册时间为当前秒级时间、昵称同账号、UUID 由账号派生。
+     * <p>
+     * 密码哈希已由 {@link #register(AccountBO, String, String)} 在本方法之前完成。
      *
+     * @param accountBO 账号信息
      * @return 是否成功
      */
-    private boolean populateAccount(AccountBO accountBO) {
+    private boolean populateIdentity(AccountBO accountBO) {
         String account = generateUniqueAccount();
         if (account == null) {
             log.warn("生成唯一账号失败，重试 {} 次后放弃", ACCOUNT_GEN_MAX_ATTEMPTS);
             return false;
         }
         accountBO.setAccount(account);
-
-        List<LibreLoginPO> libreLoginPOS;
-        try {
-            libreLoginPOS = libreLoginMapper.selectList(
-                    new LambdaQueryWrapper<LibreLoginPO>()
-                            .select(LibreLoginPO::getUuid, LibreLoginPO::getJoined, LibreLoginPO::getLastNickname)
-                            .eq(LibreLoginPO::getEmail, accountBO.getEmail())
-                            .orderByAsc(LibreLoginPO::getJoined));
-        } catch (RuntimeException e) {
-            log.warn("查询 LibreLogin 数据失败，跳过迁移，email={}: {}", accountBO.getEmail(), e.getMessage());
-            libreLoginPOS = List.of();
-        }
-        if (!libreLoginPOS.isEmpty()) {
-            LibreLoginPO first = libreLoginPOS.getFirst();
-            // LibreLogin 表中 joined 为 MySQL timestamp，转换为秒级时间戳
-            accountBO.setRegistrationTime(parseJoinedTimestamp(first.getJoined()));
-            accountBO.setMcUuid(first.getUuid());
-            accountBO.setNickName(first.getLastNickname());
-        } else {
-            accountBO.setRegistrationTime(System.currentTimeMillis() / 1000);
-            accountBO.setNickName(account);
-            // 基于账号生成固定 UUID
-            accountBO.setMcUuid(UUID.nameUUIDFromBytes(("Account:" + account)
-                    .getBytes(StandardCharsets.UTF_8)));
-        }
-
-        // 加密密码
-        String salt = RandomStringUtils.generateLowerUpper(32);
-        accountBO.setPassword(encryptor.encrypt(accountBO.getPassword(), salt));
-        accountBO.setSalt(salt);
-        accountBO.setAlgorithm(encryptor.algorithmName());
+        accountBO.setRegistrationTime(System.currentTimeMillis() / 1000);
+        accountBO.setNickName(account);
+        accountBO.setMcUuid(UUID.nameUUIDFromBytes(("Account:" + account)
+                .getBytes(StandardCharsets.UTF_8)));
         return true;
     }
 
@@ -192,24 +227,5 @@ public class RegisterServiceImpl {
                 if (state != null && state.startsWith("23")) return true;
             }
         return false;
-    }
-
-    /**
-     * 将 LibreLogin 表中 MySQL timestamp 格式的时间字符串转换为秒级时间戳。
-     *
-     * @param joined joined 字段，形如 "yyyy-MM-dd HH:mm:ss"
-     * @return 秒级时间戳，解析失败时返回当前时间戳
-     */
-    private Long parseJoinedTimestamp(String joined) {
-        if (joined == null || joined.isBlank()) return System.currentTimeMillis() / 1000;
-        try {
-            return LocalDateTime.parse(joined, JOINED_FORMATTER)
-                    .atZone(ZoneId.systemDefault())
-                    .toInstant()
-                    .getEpochSecond();
-        } catch (DateTimeParseException e) {
-            log.warn("Failed to parse LibreLogin joined time: {}", joined);
-            return System.currentTimeMillis() / 1000;
-        }
     }
 }

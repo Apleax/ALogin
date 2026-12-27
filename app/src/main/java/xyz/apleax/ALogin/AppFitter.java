@@ -33,6 +33,18 @@ public class AppFitter implements Filter {
                 log.debug("响应已渲染，忽略后续异常: {}", e.toString());
                 return;
             }
+            if (e instanceof StackOverflowError || ErrorUtils.findCause(e, StackOverflowError.class) != null) {
+                // 止血/防御纵深（非根因修复）：根因是 smart-http-common 2.5.22 的 PostInputStream.read
+                // 在客户端截断 body/半关时无进展仍递归调用自身（R-07/B1-1），已在本地补丁
+                // 2.5.22-alogin.1 中修复（见 libs/smart-http-common-patch/）。此处只在补丁缺失/旁路等
+                // 情况下兜底：固定 400 + 400002 信封，不回显任何内部信息；SOE 堆栈可能上千帧，
+                // 只记一行 WARN，绝不打印完整堆栈。
+                log.warn("请求处理栈溢出（StackOverflowError，已按 400/400002 拒绝，不打印堆栈；非根因修复）：{} {}",
+                        ctx.method(), ctx.path());
+                ctx.status(400);
+                renderApi(ctx, ApiException.of(ErrorCode.PARAM_INVALID));
+                return;
+            }
             ApiException api = ErrorUtils.findApiException(e);
             if (api != null) { renderApi(ctx, api); return; }
 
@@ -41,12 +53,18 @@ public class AppFitter implements Filter {
             if (ErrorUtils.findCause(e, NotRoleException.class) != null) { renderApi(ctx, ApiException.of(ErrorCode.GROUP_DENIED)); return; }
 
             ValidatorException validator = ErrorUtils.findCause(e, ValidatorException.class);
-            if (validator != null) { renderApi(ctx, ApiException.raw(ErrorCode.PARAM_INVALID, validator.getMessage())); return; }
+            if (validator != null) {
+                // 框架绑定失败时 message 会带 xyz.apleax...::Method@vo 内部符号，统一净化；注解中文消息保持原样
+                renderApi(ctx, ApiException.raw(ErrorCode.PARAM_INVALID,
+                        ErrorUtils.sanitizeParamMessage(validator.getMessage())));
+                return;
+            }
 
             if (e instanceof StatusException se) {          // 协议级状态：保留 HTTP 状态，正文统一编码
                 ctx.status(se.getCode());
                 renderApi(ctx, ErrorUtils.isJsonMappingError(se) ? ApiException.of(ErrorCode.PARAM_INVALID)
-                        : ApiException.raw(ErrorCode.PARAM_INVALID, se.getMessage()));
+                        : ApiException.raw(ErrorCode.PARAM_INVALID,
+                        ErrorUtils.sanitizeParamMessage(se.getMessage())));
                 return;
             }
             if (e instanceof ConstructionException ce) {

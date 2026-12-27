@@ -24,7 +24,7 @@ class AvatarRenderCacheTest {
     private static final long CAP_BYTES = 32L * 1024 * 1024;
 
     private static Cache<String, byte[]> cache() {
-        return new CaffeineConfig(null, null).AvatarRenderCache();
+        return new CaffeineConfig(null, null, null).AvatarRenderCache();
     }
 
     @Test

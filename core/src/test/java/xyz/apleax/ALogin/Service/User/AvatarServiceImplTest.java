@@ -53,7 +53,7 @@ class AvatarServiceImplTest {
                     selects.add(((LambdaQueryWrapper<?>) args[0]).getSqlSelect());
                     return skinWith(1L, null, sheet);
                 }),
-                unreachableProvider(), newCache());
+                unreachableProvider(), newCache(), new AvatarCacheState());
 
         byte[] png = service.avatar(MC_UUID.toString(), 128, true);
 
@@ -74,7 +74,7 @@ class AvatarServiceImplTest {
                             ? skinWith(1L, null, null)
                             : skinWith(1L, skin, null);
                 }),
-                unreachableProvider(), newCache());
+                unreachableProvider(), newCache(), new AvatarCacheState());
 
         byte[] png = service.avatar(MC_UUID.toString(), 64, false);
 
@@ -91,13 +91,62 @@ class AvatarServiceImplTest {
                     queries.incrementAndGet();
                     return skinWith(1L, null, sheet);
                 }),
-                unreachableProvider(), newCache());
+                unreachableProvider(), newCache(), new AvatarCacheState());
 
         byte[] first = service.avatar(MC_UUID.toString(), 96, false);
         byte[] second = service.avatar(MC_UUID.toString(), 96, false);
 
         assertEquals(1, queries.get(), "第二次应命中渲染缓存");
         assertArrayEquals(first, second);
+    }
+
+    @Test
+    void invalidateBypassesNegativeMissCacheAndRendersNewSkinImmediately() throws Exception {
+        byte[] skin = syntheticSkin();
+        java.util.concurrent.atomic.AtomicReference<SkinPO> row = new java.util.concurrent.atomic.AtomicReference<>();
+        AvatarServiceImpl service = new AvatarServiceImpl(
+                fakeSkinService(args -> row.get()),
+                new AvatarDefaultProvider(null) {
+                    @Override
+                    public byte[] load(int size) {
+                        return new byte[]{(byte) 0x50, (byte) 0x4C, (byte) 0x41, (byte) 0x43, (byte) 0x45};
+                    }
+                }, newCache(), new AvatarCacheState());
+
+        byte[] placeholder = service.avatar(MC_UUID.toString(), 64, false);
+        assertEquals(5, placeholder.length, "无皮肤行时应返回默认占位图并写入负缓存");
+
+        row.set(skinWith(1L, skin, null));
+        service.invalidate(MC_UUID);
+        byte[] rendered = service.avatar(MC_UUID.toString(), 64, false);
+
+        assertArrayEquals(AvatarRenderer.render(AvatarRenderer.buildSheet(skin), 64, false), rendered);
+    }
+
+    @Test
+    void invalidateFromAnotherServiceInstanceSharesNegativeCacheState() throws Exception {
+        byte[] skin = syntheticSkin();
+        java.util.concurrent.atomic.AtomicReference<SkinPO> row = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.function.Function<Object[], Object> getOne = args -> row.get();
+        AvatarCacheState sharedState = new AvatarCacheState();
+        AvatarDefaultProvider placeholder = new AvatarDefaultProvider(null) {
+            @Override
+            public byte[] load(int size) {
+                return new byte[]{(byte) 0x50, (byte) 0x4C, (byte) 0x41, (byte) 0x43, (byte) 0x45};
+            }
+        };
+        // 模拟运行时 Dami provider 与注入到 SkinLibraryServiceImpl 的 AvatarServiceImpl 为两份实例
+        AvatarServiceImpl providerInstance = new AvatarServiceImpl(fakeSkinService(getOne), placeholder, newCache(), sharedState);
+        AvatarServiceImpl injectedInstance = new AvatarServiceImpl(fakeSkinService(getOne), placeholder, newCache(), sharedState);
+
+        assertEquals(5, providerInstance.avatar(MC_UUID.toString(), 64, false).length,
+                "无皮肤时应先返回占位图并写入负缓存");
+        row.set(skinWith(1L, skin, null));
+        injectedInstance.invalidate(MC_UUID);
+        byte[] rendered = providerInstance.avatar(MC_UUID.toString(), 64, false);
+
+        assertArrayEquals(AvatarRenderer.render(AvatarRenderer.buildSheet(skin), 64, false), rendered,
+                "另一实例上的 invalidate 也必须让负缓存立即失效");
     }
 
     private static Cache<String, byte[]> newCache() {

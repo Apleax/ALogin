@@ -18,7 +18,6 @@ import org.noear.solon.core.bean.LifecycleBean;
 import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.BindType;
-import xyz.apleax.ALogin.Enum.LoginDevice;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
@@ -27,6 +26,8 @@ import xyz.apleax.ALogin.POJO.PremiumDeviceCode;
 import xyz.apleax.ALogin.POJO.PremiumFlowStatus;
 import xyz.apleax.ALogin.POJO.PremiumProfile;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
+import xyz.apleax.ALogin.Service.Account.AccountLoginStateService;
+import xyz.apleax.ALogin.Service.Account.GameATokenPolicy;
 import xyz.apleax.ALogin.Service.User.UserConfigServiceImpl;
 import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.RandomStringUtils;
@@ -61,19 +62,22 @@ public class PremiumServiceImpl implements LifecycleBean {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache;
     private final UserConfigServiceImpl userConfigService;
+    private final AccountLoginStateService loginStateService;
 
     public PremiumServiceImpl(PremiumOAuthService oauthService,
                               PremiumAssertionService assertionService,
                               @Ds("DataBase") IAccountService accountService,
                               @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                               @Inject("AccountIndexCache") LoadingCache<@NotNull AccountIndexCache, String> accountIndexCache,
-                              UserConfigServiceImpl userConfigService) {
+                              UserConfigServiceImpl userConfigService,
+                              AccountLoginStateService loginStateService) {
         this.oauthService = oauthService;
         this.assertionService = assertionService;
         this.accountService = accountService;
         this.accountCache = accountCache;
         this.accountIndexCache = accountIndexCache;
         this.userConfigService = userConfigService;
+        this.loginStateService = loginStateService;
     }
 
     @Override
@@ -329,8 +333,6 @@ public class PremiumServiceImpl implements LifecycleBean {
         if (accountPO == null) throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
         if (!userConfigService.isAutoLoginEnabled(account, BindType.JAVA))
             throw ApiException.of(ErrorCode.AUTO_LOGIN_DISABLED);
-        log.info("正版自动登录，account={}, premiumUuid={}, name={}, ip={}",
-                account, profile.uuid(), profile.name(), realIp);
         return completeLogin(account, accountPO, realIp, token, profile);
     }
 
@@ -346,19 +348,24 @@ public class PremiumServiceImpl implements LifecycleBean {
                     && updatePremiumName(account, profile.name()))
                 log.info("正版名称变更已同步，account={}, premiumName={}", account, profile.name());
             if (ClientIp.isValid(realIp)) {
-                boolean updated = accountService.update(new LambdaUpdateWrapper<AccountPO>()
-                        .set(AccountPO::getLastLoginIp, realIp)
-                        .eq(AccountPO::getAccount, account));
+                boolean updated = loginStateService.recordLogin(account, realIp, System.currentTimeMillis());
                 if (!updated) {
                     log.error("更新最后登录 IP 失败，拒绝正版登录，account={}", account);
                     throw ApiException.of(ErrorCode.LOGIN_PERSIST_FAILED);
                 }
-                accountCache.invalidate(account);
+            } else {
+                try {
+                    if (!loginStateService.recordLoginWithoutIp(account, System.currentTimeMillis())) {
+                        log.warn("更新最后登录时间失败，account={}", account);
+                    }
+                } catch (RuntimeException e) {
+                    log.warn("更新最后登录时间异常，account={}: {}", account, e.getMessage());
+                }
             }
-            StpUtil.login(account, LoginDevice.GAME.getKey());
+            // B5 DES-01 A：正版自动登录/一键登录统一走 game 键 AToken TTL 策略
+            GameATokenPolicy.login(account);
             StpUtil.getTokenSession().set("loginMethod", AccountType.PREMIUM_UUID.getKey());
             Dami.bus().send("LoginEvent", loginEventPayload(account, token, StpUtil.getTokenValue()));
-            log.info("正版登录成功，account={}, premiumUuid={}, name={}", account, profile.uuid(), profile.name());
             return profile;
         } finally {
             SaTokenContextMockUtil.clearContext();
@@ -376,6 +383,8 @@ public class PremiumServiceImpl implements LifecycleBean {
         // 本次登录的账号↔正版绑定已经生效（账号就是按 premium_uuid 查出来的），
         // 明确告知下游不必再走 PremiumBind 兜底，省掉一次必然幂等的绑定写入
         payload.put("premiumBound", "true");
+        // B2-1 / A06：正版自动登录/一键登录是合法放行生产者，显式确认
+        payload.put("confirmed", "true");
         return payload;
     }
 

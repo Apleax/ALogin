@@ -6,7 +6,6 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.noear.solon.Solon;
 import org.noear.solon.annotation.SolonMain;
 import org.noear.solon.core.util.ResourceUtil;
-import org.noear.solon.web.cors.CrossFilter;
 
 import java.io.*;
 import java.net.URL;
@@ -60,12 +59,22 @@ public class App {
             Solon.cfg().loadAdd(configPath);
             Solon.cfg().loadAdd(permissionPath);
 
+            // OPS-01：MineSkin API key 未配置（null/空串/纯空白）时在启动阶段安全停止：
+            // 不监听、不匿名外呼、不落库；只打印固定文案，不打印 key 值。
+            String mineskinApiKey = Solon.cfg().get("minestom.mineskin-api-key");
+            if (mineskinApiKey == null || mineskinApiKey.trim().isEmpty()) {
+                log.error("minestom.mineskin-api-key 未配置，服务停止");
+                Solon.stop();
+                return;
+            }
+
             String cross = Solon.cfg().get("cross.allow-origin", "*");
-            if (cross == null || cross.isBlank() || "*".equals(cross))
-                app.router().filter(-1, new CrossFilter().allowedOrigins("*"));
-            else app.router().filter(-1, new CrossFilter()
-                    .allowedOrigins(cross)
-                    .allowCredentials(true));
+            boolean hstsEnabled = Solon.cfg().getBool("Security.headers.hsts-enabled", false);
+            // 安全头过滤器放最外层（index -1000，低于 AppFitter 默认的 0），保证所有响应（含 4xx/5xx 信封与 OPTIONS）都带头
+            app.router().filter(-1000, new SecurityHeadersFilter(hstsEnabled));
+            // CORS 精确白名单：index -1，OPTIONS 预检在此直接结束，不进入 Sa-Token 鉴权
+            app.router().filter(-1, new CorsFilter(cross));
+            log.info("CORS allow-origin={}；Security.headers.hsts-enabled={}", cross, hstsEnabled);
             log.info("ALogin Version: {}", Solon.cfg().get("solon.app.version"));
         });
     }

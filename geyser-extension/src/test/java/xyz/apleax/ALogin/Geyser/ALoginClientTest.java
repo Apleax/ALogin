@@ -10,6 +10,8 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -122,6 +124,196 @@ class ALoginClientTest {
             JsonObject body = JsonParser.parseString(stub.body()).getAsJsonObject();
             assertEquals("Email", body.get("type").getAsString());
             assertEquals("player@example.com", body.get("email").getAsString());
+        }
+    }
+
+    @Test
+    void loginParsesTwoFactorChallenge() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("{\"code\":401015,\"description\":\"请输入动态令牌\","
+                + "\"data\":{\"challengeToken\":\"challenge-secret\",\"expiresAt\":1790000000123}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, logger);
+
+            ALoginClient.Result result = client.login("player@example.com", "password");
+
+            assertFalse(result.success());
+            assertTrue(result.twoFactorRequired());
+            assertNull(result.token());
+            assertEquals(401015, result.code());
+            assertEquals("请输入动态令牌", result.message());
+            assertEquals("challenge-secret", result.challengeToken());
+            assertEquals(1790000000123L, result.expiresAt());
+            assertEquals("POST", stub.method());
+            assertEquals("/api/web/account/Login", stub.path());
+            assertNoLogContains(logger, "challenge-secret", "password");
+        }
+    }
+
+    @Test
+    void loginTwoFactorRequiredWithoutChallengeStaysOrdinaryFailure() throws Exception {
+        try (Stub stub = new Stub("{\"code\":401015,\"description\":\"请输入动态令牌\",\"data\":{}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, new TestExtensionLogger());
+
+            ALoginClient.Result result = client.login("player@example.com", "password");
+
+            assertFalse(result.success());
+            assertFalse(result.twoFactorRequired());
+            assertEquals(401015, result.code());
+            assertEquals("请输入动态令牌", result.message());
+            assertNull(result.challengeToken());
+            assertEquals(0L, result.expiresAt());
+        }
+    }
+
+    @Test
+    void loginRetainsBusinessErrorCode() throws Exception {
+        try (Stub stub = new Stub("{\"code\":401005,\"description\":\"邮箱或密码错误\"}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, new TestExtensionLogger());
+
+            ALoginClient.Result result = client.login("player@example.com", "wrong-password");
+
+            assertFalse(result.success());
+            assertFalse(result.twoFactorRequired());
+            assertEquals(401005, result.code());
+            assertEquals("邮箱或密码错误", result.message());
+            assertNull(result.token());
+        }
+    }
+
+    @Test
+    void autoLoginByXuidStillPostsExpectedRequestAndParsesTokenValue() throws Exception {
+        try (Stub stub = new Stub("{\"code\":200,\"data\":{\"tokenValue\":\"xuid-token\"}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, new TestExtensionLogger());
+
+            ALoginClient.Result result = client.autoLoginByXuid("2535412345678901", "BedrockPlayer");
+
+            assertTrue(result.success());
+            assertEquals("xuid-token", result.token());
+            assertEquals(200, result.code());
+            assertEquals("/api/internal/bedrock/AutoLogin", stub.path());
+            JsonObject body = JsonParser.parseString(stub.body()).getAsJsonObject();
+            assertEquals("2535412345678901", body.get("xuid").getAsString());
+            assertEquals("BedrockPlayer", body.get("name").getAsString());
+        }
+    }
+
+    @Test
+    void verifyTwoFactorPostsExpectedRequestAndReturnsToken() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("{\"code\":200,\"data\":{\"tokenValue\":\"web-token\"}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(),
+                    new Settings.Header("X-ALogin-Key", "test-secret"), logger);
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "654321");
+
+            assertTrue(result.success());
+            assertFalse(result.twoFactorRequired());
+            assertEquals("web-token", result.token());
+            assertEquals(200, result.code());
+            assertNull(result.message());
+            assertNull(result.challengeToken());
+            assertEquals("POST", stub.method());
+            assertEquals("/api/web/account/Login/TwoFactor", stub.path());
+            JsonObject body = JsonParser.parseString(stub.body()).getAsJsonObject();
+            assertEquals("challenge-token-for-verify", body.get("challengeToken").getAsString());
+            assertEquals("654321", body.get("code").getAsString());
+            assertEquals(2, body.size());
+            assertEquals("test-secret", stub.header("X-ALogin-Key"));
+            assertEquals("application/json; charset=UTF-8", stub.header("Content-Type"));
+            assertNoLogContains(logger, "challenge-token-for-verify", "654321");
+        }
+    }
+
+    @Test
+    void verifyTwoFactorRetainsInvalidCode() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("{\"code\":401016,\"description\":\"动态令牌错误或已失效\"}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, logger);
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "111111");
+
+            assertFalse(result.success());
+            assertEquals(401016, result.code());
+            assertEquals("动态令牌错误或已失效", result.message());
+            assertNull(result.token());
+            assertEquals("/api/web/account/Login/TwoFactor", stub.path());
+            assertNoLogContains(logger, "challenge-token-for-verify", "111111");
+        }
+    }
+
+    @Test
+    void verifyTwoFactorRetainsThrottleCodeAndServerDescription() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("{\"code\":429005,\"description\":\"动态令牌尝试过多，请 2 分钟后重试\","
+                + "\"data\":{\"retryAfterSeconds\":90}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, logger);
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "222222");
+
+            assertFalse(result.success());
+            assertEquals(429005, result.code());
+            assertEquals("动态令牌尝试过多，请 2 分钟后重试", result.message());
+            assertNull(result.token());
+            assertNoLogContains(logger, "challenge-token-for-verify", "222222");
+        }
+    }
+
+    @Test
+    void verifyTwoFactorRetainsUnavailableCodeAndServerDescription() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("{\"code\":503030,\"description\":\"双因素验证服务暂不可用，请稍后重试\"}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, logger);
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "333333");
+
+            assertFalse(result.success());
+            assertEquals(503030, result.code());
+            assertEquals("双因素验证服务暂不可用，请稍后重试", result.message());
+            assertNull(result.token());
+            assertNoLogContains(logger, "challenge-token-for-verify", "333333");
+        }
+    }
+
+    @Test
+    void verifyTwoFactorTreatsSuccessWithoutTokenAsFailure() throws Exception {
+        try (Stub stub = new Stub("{\"code\":200,\"data\":{}}")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, new TestExtensionLogger());
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "444444");
+
+            assertFalse(result.success());
+            assertEquals(200, result.code());
+            assertEquals("登录失败", result.message());
+            assertNull(result.token());
+        }
+    }
+
+    @Test
+    void verifyTwoFactorNonJsonResponseNeverLogsSecrets() throws Exception {
+        TestExtensionLogger logger = new TestExtensionLogger();
+        try (Stub stub = new Stub("<html>gateway error</html>")) {
+            ALoginClient client = new ALoginClient(stub.baseUrl(), null, logger);
+
+            ALoginClient.Result result = client.verifyTwoFactor("challenge-token-for-verify", "555555");
+
+            assertFalse(result.success());
+            assertEquals(0, result.code());
+            assertEquals("认证服务返回异常, 请联系管理员", result.message());
+            assertTrue(logger.errors().stream().anyMatch(message -> message.contains("non-JSON response")));
+            assertNoLogContains(logger, "challenge-token-for-verify", "555555");
+        }
+    }
+
+    private static void assertNoLogContains(TestExtensionLogger logger, String... secrets) {
+        List<String> messages = new ArrayList<>();
+        messages.addAll(logger.infos());
+        messages.addAll(logger.warnings());
+        messages.addAll(logger.errors());
+        messages.addAll(logger.debugs());
+        for (String message : messages) {
+            for (String secret : secrets) {
+                assertFalse(message.contains(secret), "log leaked sensitive value: " + message);
+            }
         }
     }
 

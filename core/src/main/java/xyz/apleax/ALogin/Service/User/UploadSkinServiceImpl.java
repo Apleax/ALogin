@@ -34,7 +34,9 @@ import xyz.apleax.ALogin.Util.AvatarRenderer;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -97,6 +99,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final MineSkinClient skinsClient;
     private final SkinPersistenceService skinPersistenceService;
+    private final SkinPropertiesService skinPropertiesService;
     private final SkinStatusServiceImpl skinStatusService;
     private final AvatarServiceImpl avatarService;
     private final ISkinLibraryService skinLibraryService;
@@ -106,6 +109,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
             @Inject MineSkinClient skinsClient,
             @Inject SkinPersistenceService skinPersistenceService,
+            @Inject SkinPropertiesService skinPropertiesService,
             @Inject SkinStatusServiceImpl skinStatusService,
             @Inject AvatarServiceImpl avatarService,
             @Inject ISkinLibraryService skinLibraryService,
@@ -113,6 +117,7 @@ public class UploadSkinServiceImpl implements LifecycleBean {
         this.accountCache = accountCache;
         this.skinsClient = skinsClient;
         this.skinPersistenceService = skinPersistenceService;
+        this.skinPropertiesService = skinPropertiesService;
         this.skinStatusService = skinStatusService;
         this.avatarService = avatarService;
         this.skinLibraryService = skinLibraryService;
@@ -164,14 +169,26 @@ public class UploadSkinServiceImpl implements LifecycleBean {
             log.warn("皮肤文件超过大小上限，用户: {}，size={} bytes", account, skinData.length);
             throw ApiException.of(ErrorCode.SKIN_TOO_LARGE);
         }
-        int[] dimensions = readSkinDimensions(skinData);
-        if (dimensions == null) {
-            log.warn("皮肤文件不是可解析的图片，用户: {}", account);
+        // 契约（UNV-07）：只接受可完整解码的 PNG；改名 GIF/JPEG/BMP、截断 PNG 一律在此拒绝。
+        // 完整解码（而非只读文件头）才能保证 PNG 结构合法、IDAT 数据完整。
+        BufferedImage skinImage = decodeSkinPng(skinData);
+        if (skinImage == null) {
+            log.warn("皮肤文件不是可完整解码的 PNG 图片，用户: {}", account);
             throw ApiException.of(ErrorCode.SKIN_TYPE_UNSUPPORTED);
         }
-        if (dimensions[0] != SKIN_WIDTH || dimensions[1] != SKIN_HEIGHT_MODERN) {
-            log.warn("皮肤尺寸不合法，用户: {}", account);
+        if (!isSkinDimensionValid(skinImage)) {
+            log.warn("皮肤尺寸不合法，用户: {}，实际: {}x{}", account, skinImage.getWidth(), skinImage.getHeight());
             throw ApiException.of(ErrorCode.SKIN_DIMENSION_INVALID);
+        }
+
+        // 契约变化：此前 skinData 为上传原始字节，查重 hash / 入库 / MineSkin 出站均原样转发；
+        // 自本版本起，此处将 skinData 替换为「解码后重编码的规范 PNG」净化字节（像素无损、RGBA 原样），
+        // polyglot 尾缀与无关 chunk 随重编码丢弃，后续全部步骤只消费净化字节。
+        skinData = encodeSkinPng(skinImage);
+        if (skinData == null) {
+            // 防御分支：有 PNG reader 必有 writer，正常不可达
+            log.warn("皮肤图片重编码为规范 PNG 失败，用户: {}", account);
+            throw ApiException.of(ErrorCode.SKIN_TYPE_UNSUPPORTED);
         }
 
         // 一次取出该账号已有的条目（最多 5 条），同时完成查重与容量判断
@@ -226,9 +243,11 @@ public class UploadSkinServiceImpl implements LifecycleBean {
                 long libraryId = writeLibraryWithRetry(account, mcUuid, skinUuid, fileHash,
                         variant, skinData, avatarSheet, properties, firstUpload);
 
-                accountCache.invalidate(account);
-                // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像
-                if (firstUpload) avatarService.invalidate(mcUuid);
+                // 只有首次上传会自动应用，此时相当于一次切换，才需要刷新头像与皮肤属性缓存
+                if (firstUpload) {
+                    avatarService.invalidate(mcUuid);
+                    skinPropertiesService.invalidate(mcUuid);
+                }
                 skinStatusService.markSuccess(account, libraryId);
                 log.debug("皮肤已加入衣柜，用户: {}，条目: {}，首次应用: {}", account, libraryId, firstUpload);
             } catch (SkinProcessException e) {
@@ -331,22 +350,62 @@ public class UploadSkinServiceImpl implements LifecycleBean {
     }
 
     /**
-     * 只读图片头判断是否为 Minecraft 官方支持的皮肤尺寸（64x64）
+     * 用 PNG ImageReader 完整解码皮肤字节（UNV-07）。
+     * <p>
+     * 与旧实现只读文件头不同，这里执行 {@code read(0)} 完整解码：
+     * 改名 GIF/JPEG/BMP（非 PNG 签名）、截断 PNG（IHDR 后无 IDAT / IDAT 数据不足）、
+     * 纯文本等无法完整解码的输入一律返回 null。
+     * polyglot（合法 PNG + 尾缀 zip/html 等）能完整解码，尾缀在后续重编码时被丢弃。
+     *
+     * @param skinData 上传的原始字节
+     * @return 解码后的图片；不可解析/截断时返回 null
      */
-    private static int[] readSkinDimensions(byte[] skinData) {
+    static BufferedImage decodeSkinPng(byte[] skinData) {
         try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(skinData))) {
             if (iis == null) return null;
-            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            // 显式取 PNG reader：不按字节签名嗅探格式，改名样本在此拒绝
+            Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("png");
             if (!readers.hasNext()) return null;
             ImageReader reader = readers.next();
             try {
                 reader.setInput(iis, true, true);
-                return new int[]{reader.getWidth(0), reader.getHeight(0)};
+                return reader.read(0); // 完整解码；损坏/截断在此抛异常
+            } catch (IOException | RuntimeException e) {
+                log.warn("皮肤图片 PNG 解码失败: {}", e.toString());
+                return null;
             } finally {
                 reader.dispose();
             }
         } catch (IOException e) {
-            log.warn("皮肤图片解析失败: {}", e.getMessage());
+            log.warn("皮肤图片输入流异常: {}", e.toString());
+            return null;
+        }
+    }
+
+    /**
+     * 皮肤尺寸必须为 Minecraft 官方 64x64（64x32 旧皮肤不支持）
+     */
+    static boolean isSkinDimensionValid(BufferedImage image) {
+        return image.getWidth() == SKIN_WIDTH && image.getHeight() == SKIN_HEIGHT_MODERN;
+    }
+
+    /**
+     * 把解码后的图片重编码为规范 PNG。
+     * 不做颜色空间转换、不重新绘制：读出的 BufferedImage 原样写出，RGBA/透明像素保持无损。
+     *
+     * @param image 已通过完整解码的图片
+     * @return 规范 PNG 字节；无 PNG writer 或写出异常时返回 null
+     */
+    static byte[] encodeSkinPng(BufferedImage image) {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!ImageIO.write(image, "png", out)) {
+                log.warn("皮肤图片 PNG 编码失败：无可用 PNG writer");
+                return null;
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            log.warn("皮肤图片 PNG 编码失败: {}", e.toString());
             return null;
         }
     }

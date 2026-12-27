@@ -9,6 +9,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -17,6 +18,16 @@ import java.util.Map;
  * @author Apleax
  */
 final class ALoginClient {
+    /** 业务成功码 */
+    static final int CODE_OK = 200;
+    /** 密码正确但账号已开启双因素验证: data 携带 challengeToken/expiresAt */
+    static final int CODE_TWO_FACTOR_REQUIRED = 401015;
+    /** 第二步动态码错误或挑战已失效 */
+    static final int CODE_TWO_FACTOR_INVALID = 401016;
+    /** 第二步尝试次数过多, data.retryAfterSeconds 给出冷却秒数 */
+    static final int CODE_TWO_FACTOR_THROTTLED = 429005;
+    /** 第二步依赖的动态令牌服务暂不可用 */
+    static final int CODE_TWO_FACTOR_UNAVAILABLE = 503030;
     private static final Gson GSON = new Gson();
     /**
      * 所有玩家共用的连接池（固定 HTTP/1.1）
@@ -57,6 +68,19 @@ final class ALoginClient {
         return login("/api/internal/bedrock/AutoLogin", GSON.toJson(Map.of(
                 "xuid", xuid,
                 "name", name == null ? "" : name)), "免密登录");
+    }
+
+    /**
+     * 双因素登录第二步: 用密码阶段签发的挑战与 6 位动态码换 sa-token
+     * <p>
+     * 挑战与动态码只放在请求体里, 不写日志; 请求头与普通登录一致。
+     */
+    Result verifyTwoFactor(String challengeToken, String code) {
+        Map<String, String> payload = new LinkedHashMap<>();
+        payload.put("challengeToken", challengeToken);
+        payload.put("code", code);
+        // 复用既有“登录”失败兜底文案，避免在客户端自创未确认的玩家可见提示。
+        return login("/api/web/account/Login/TwoFactor", GSON.toJson(payload), "登录");
     }
 
     /**
@@ -167,25 +191,27 @@ final class ALoginClient {
             body = post(path, jsonBody, DEFAULT_TIMEOUT);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return new Result(null, action + "请求被中断, 请重试");
+            return Result.failure(action + "请求被中断, 请重试");
         } catch (Exception e) {
             logger.error("Failed to " + path + " through ALogin: " + e.getMessage());
-            return new Result(null, "无法连接认证服务, 请稍后再试");
+            return Result.failure("无法连接认证服务, 请稍后再试");
         }
-        if (body == null) return new Result(null, "认证服务返回异常, 请联系管理员");
-        JsonElement data = isOk(body) ? body.get("data") : null;
-        if (data != null) {
-            String token = null;
-            if (data.isJsonObject()) {
-                JsonElement tokenValue = data.getAsJsonObject().get("tokenValue");
-                if (tokenValue != null && tokenValue.isJsonPrimitive() && tokenValue.getAsJsonPrimitive().isString())
-                    token = tokenValue.getAsString();
-            } else if (data.isJsonPrimitive() && data.getAsJsonPrimitive().isString()) {
-                token = data.getAsString();
+        if (body == null) return Result.failure("认证服务返回异常, 请联系管理员");
+        int code = codeOf(body);
+        if (code == CODE_OK) {
+            String token = tokenOf(body);
+            if (token != null && !token.isBlank()) return new Result(token, null, code, null, 0L);
+        }
+        String failureMessage = message(body, action + "失败");
+        if (code == CODE_TWO_FACTOR_REQUIRED) {
+            JsonObject data = dataObject(body);
+            String challengeToken = stringMember(data, "challengeToken");
+            long expiresAt = longMember(data, "expiresAt");
+            if (challengeToken != null && !challengeToken.isBlank() && expiresAt > 0) {
+                return new Result(null, failureMessage, code, challengeToken, expiresAt);
             }
-            if (token != null && !token.isBlank()) return new Result(token, null);
         }
-        return new Result(null, message(body, action + "失败"));
+        return new Result(null, failureMessage, code, null, 0L);
     }
 
     /**
@@ -212,9 +238,59 @@ final class ALoginClient {
     }
 
     private static boolean isOk(JsonObject body) {
+        return codeOf(body) == CODE_OK;
+    }
+
+    /**
+     * 读取业务码; 缺失或非数字时返回 0(视为传输层/响应异常)
+     */
+    private static int codeOf(JsonObject body) {
         JsonElement code = body.get("code");
-        return code != null && code.isJsonPrimitive() && code.getAsJsonPrimitive().isNumber()
-                && code.getAsInt() == 200;
+        if (code == null || !code.isJsonPrimitive() || !code.getAsJsonPrimitive().isNumber()) return 0;
+        try {
+            return code.getAsInt();
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 取出登录成功响应里的 token: data 可以是 SaTokenInfo 对象(tokenValue)或纯字符串
+     */
+    private static String tokenOf(JsonObject body) {
+        JsonElement data = body.get("data");
+        if (data == null) return null;
+        if (data.isJsonObject()) {
+            JsonElement tokenValue = data.getAsJsonObject().get("tokenValue");
+            if (tokenValue != null && tokenValue.isJsonPrimitive() && tokenValue.getAsJsonPrimitive().isString())
+                return tokenValue.getAsString();
+            return null;
+        }
+        if (data.isJsonPrimitive() && data.getAsJsonPrimitive().isString()) return data.getAsString();
+        return null;
+    }
+
+    private static JsonObject dataObject(JsonObject body) {
+        JsonElement data = body.get("data");
+        return data != null && data.isJsonObject() ? data.getAsJsonObject() : null;
+    }
+
+    private static String stringMember(JsonObject object, String name) {
+        if (object == null) return null;
+        JsonElement value = object.get(name);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) return null;
+        return value.getAsString();
+    }
+
+    private static long longMember(JsonObject object, String name) {
+        if (object == null) return 0L;
+        JsonElement value = object.get(name);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return 0L;
+        try {
+            return value.getAsLong();
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     private static String message(JsonObject body, String fallback) {
@@ -240,9 +316,34 @@ final class ALoginClient {
         return text.length() <= 200 ? text : text.substring(0, 200) + "...";
     }
 
-    record Result(String token, String message) {
+    /**
+     * 登录/双因素验证的解析结果
+     *
+     * @param token          成功时的 sa-token(登录/免密/第二步成功)
+     * @param message        失败时的服务端描述或客户端兜底文案
+     * @param code           业务码; 网络/解析失败为 0
+     * @param challengeToken 401015 时密码阶段签发的短期挑战, 其余情况为 null(不写日志)
+     * @param expiresAt      挑战过期时间(epoch 毫秒), 仅 401015 有效
+     */
+    record Result(String token, String message, int code, String challengeToken, long expiresAt) {
+        Result(String token, String message) {
+            this(token, message, token != null ? CODE_OK : 0, null, 0L);
+        }
+
+        static Result failure(String message) {
+            return new Result(null, message, 0, null, 0L);
+        }
+
         boolean success() {
             return token != null;
+        }
+
+        /**
+         * 是否需要进入双因素第二步; 缺少挑战或过期时间的畸形 401015 不进入
+         */
+        boolean twoFactorRequired() {
+            return code == CODE_TWO_FACTOR_REQUIRED && challengeToken != null && !challengeToken.isBlank()
+                    && expiresAt > 0;
         }
     }
 }

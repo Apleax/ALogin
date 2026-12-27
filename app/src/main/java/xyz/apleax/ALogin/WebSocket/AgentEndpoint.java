@@ -12,6 +12,7 @@ import xyz.apleax.ALogin.Service.Agent.ServerRegistry;
 import xyz.apleax.ALogin.Util.AgentIds;
 
 import java.lang.reflect.Type;
+import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +36,12 @@ public class AgentEndpoint extends SimpleWebSocketListener {
      * 冲突连接未自行断开时的强制关闭等待时间（秒）
      */
     private static final long DUPLICATE_CLOSE_SECONDS = 5L;
+    /**
+     * UNV-06：文本帧大小上限（字符数）。smart-http 无帧大小配置项（solon-server-smarthttp 4.1.1
+     * 的配置元数据仅有 http 级属性），故在应用层拦截：超限/空帧直接关闭连接。
+     * 包内可见（供 AgentEndpointTest 引用真实常量，避免测试与实现限值漂移）。
+     */
+    static final int MAX_FRAME_CHARS = 65536;
 
     private final Map<String, WebSocket> sessions = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -48,6 +55,12 @@ public class AgentEndpoint extends SimpleWebSocketListener {
 
     @Override
     public void onMessage(WebSocket socket, String text) {
+        if (text == null || text.length() > MAX_FRAME_CHARS) {
+            log.warn("代理帧为空或超过大小上限，remote={}, length={}", socket.remoteAddress(),
+                    text == null ? -1 : text.length());
+            socket.close();
+            return;
+        }
         Map<String, Object> frame = parse(text);
         if (frame == null) return;
         Map<String, Object> data = data(frame.get("data"));
@@ -61,6 +74,17 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             }
             default -> log.debug("忽略未知帧类型: {}", frame.get("type"));
         }
+    }
+
+    /**
+     * UNV-06：agent 协议（hello/metrics）只用 JSON 文本帧；二进制帧不属于协议，整帧拒绝，
+     * 避免框架把超大二进制帧收进内存后再被应用层丢弃。
+     */
+    @Override
+    public void onMessage(WebSocket socket, ByteBuffer bytes) {
+        log.warn("代理协议仅接受 JSON 文本帧，拒绝二进制帧，remote={}, size={}", socket.remoteAddress(),
+                bytes == null ? -1 : bytes.remaining());
+        socket.close();
     }
 
     @Override

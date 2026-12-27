@@ -49,6 +49,16 @@
             <groupId>org.noear</groupId>
             <artifactId>solon-server-smarthttp</artifactId>
         </dependency>
+        <!-- R-07/B1-1：显式锁定 smart-http-common 本地补丁版（自定义版本 2.5.22-alogin.1）。
+             solon-server-smarthttp 传递依赖的上游 2.5.22 无官方修复，PostInputStream.read 在客户端
+             截断 body/半关时无进展递归导致 StackOverflowError；补丁见 libs/smart-http-common-patch/。
+             版本在根 pom 的 dependencyManagement 中锁定；此处显式声明确保直接依赖生效。
+             本地仓库缺少该 artifact 时构建失败（不会静默回退上游版）。 -->
+        <dependency>
+            <groupId>org.noear</groupId>
+            <artifactId>smart-http-common</artifactId>
+            <version>${smart-http-common.version}</version>
+        </dependency>
         <!-- Json序列化支持插件 -->
         <dependency>
             <groupId>org.noear</groupId>
@@ -98,6 +108,12 @@
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <scope>provided</scope>
+        </dependency>
+        <!-- 测试 -->
+        <dependency>
+            <groupId>org.noear</groupId>
+            <artifactId>solon-test-junit5</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 

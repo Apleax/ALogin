@@ -8,6 +8,7 @@ import xyz.apleax.ALogin.Error.ErrorCode;
 import java.time.Duration;
 import java.util.concurrent.TimeoutException;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -88,5 +89,28 @@ class ErrorUtilsTest {
                 "JsonParseException 应被识别为 JSON 映射错误");
         assertFalse(ErrorUtils.isJsonMappingError(new RuntimeException("x")),
                 "普通 RuntimeException 不应被识别为 JSON 映射错误");
+    }
+
+    // ===== 参数错误文案净化（红队 B#2：空 body 泄漏内部包/类/方法/VO 名） =====
+
+    @Test
+    void sanitizesFrameworkBindingMessageWithInternalSymbols() {
+        String leak = "Parameter change failed: xyz.apleax.ALogin.Controller.Account::Login@loginVO";
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage(leak));
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage("xyz.apleax.ALogin.Controller.Account"));
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage("  Parameter change failed: Foo  "));
+    }
+
+    @Test
+    void keepsAnnotationValidationMessagesVerbatim() {
+        assertEquals("邮箱不能为空", ErrorUtils.sanitizeParamMessage("邮箱不能为空"));
+        assertEquals("密码长度必须在6-24之间", ErrorUtils.sanitizeParamMessage(" 密码长度必须在6-24之间 "));
+    }
+
+    @Test
+    void sanitizesBlankMessageToFixedParamInvalid() {
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage(null));
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage(""));
+        assertEquals("参数格式错误", ErrorUtils.sanitizeParamMessage("   "));
     }
 }

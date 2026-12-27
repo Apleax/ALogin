@@ -8,8 +8,8 @@ import com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import org.apache.ibatis.type.BlobTypeHandler;
 import xyz.apleax.ALogin.POJO.GameProfile;
+import xyz.apleax.ALogin.TypeHandler.BytesTypeHandler;
 import xyz.apleax.ALogin.TypeHandler.UuidTypeHandler;
 
 import java.util.List;
@@ -50,12 +50,12 @@ public class SkinLibraryPO {
     /**
      * 64×64 皮肤原图
      */
-    @TableField(typeHandler = BlobTypeHandler.class)
+    @TableField(typeHandler = BytesTypeHandler.class)
     private byte[] skinImg;
     /**
      * 16×8 头像贴图；为空时读路径现场生成
      */
-    @TableField(typeHandler = BlobTypeHandler.class)
+    @TableField(typeHandler = BytesTypeHandler.class)
     private byte[] avatar;
     /**
      * textures 的 value/signature，切换时直接复用

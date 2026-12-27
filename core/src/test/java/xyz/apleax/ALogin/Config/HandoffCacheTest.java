@@ -73,7 +73,7 @@ class HandoffCacheTest {
     }
 
     private static BedrockServiceImpl service(Cache<String, Handoff> cache) {
-        return new BedrockServiceImpl(new PremiumAssertionService(), null, null, null, null, cache);
+        return new BedrockServiceImpl(new PremiumAssertionService(), null, null, null, null, cache, null);
     }
 
     private static String login(String account) {
