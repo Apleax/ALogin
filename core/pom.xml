@@ -88,11 +88,6 @@
             <groupId>org.noear</groupId>
             <artifactId>solon-security-vault</artifactId>
         </dependency>
-        <!-- 双因素验证绑定二维码（纯 Java 编码核心，无原生依赖） -->
-        <dependency>
-            <groupId>com.google.zxing</groupId>
-            <artifactId>core</artifactId>
-        </dependency>
         <!-- 皮肤上传 -->
         <dependency>
             <groupId>org.mineskin</groupId>

@@ -17,7 +17,9 @@ import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import xyz.apleax.ALogin.PO.AccountPO;
 import xyz.apleax.ALogin.PO.AccountLoginStatePO;
 import xyz.apleax.ALogin.PO.AccountTwoFactorPO;
+import xyz.apleax.ALogin.PO.LoginThrottlePO;
 import xyz.apleax.ALogin.PO.TwoFactorEnrollmentPO;
+import xyz.apleax.ALogin.SQL.Mapper.LoginThrottleMapper;
 import xyz.apleax.ALogin.SQL.Service.IAccountTwoFactorService;
 import xyz.apleax.ALogin.SQL.Service.IAccountService;
 import xyz.apleax.ALogin.SQL.Service.IAccountLoginStateService;
@@ -100,6 +102,22 @@ final class TestAccountDb implements AutoCloseable {
                 created_at BIGINT NOT NULL
             )
             """;
+    private static final String LOGIN_THROTTLE_DDL = """
+            CREATE TABLE login_throttle (
+                account VARCHAR(8) NOT NULL PRIMARY KEY,
+                window_start BIGINT NOT NULL,
+                fail_count INT NOT NULL DEFAULT 0,
+                challenge_required BOOLEAN NOT NULL DEFAULT FALSE,
+                challenge_sent_at BIGINT,
+                send_count INT NOT NULL DEFAULT 0,
+                send_window_start BIGINT,
+                verified_until BIGINT,
+                with_code_fail_count INT NOT NULL DEFAULT 0,
+                locked_until BIGINT,
+                last_fail_ip VARCHAR(45),
+                updated_at BIGINT NOT NULL
+            )
+            """;
 
     interface AccountMapper extends BaseMapper<AccountPO> {
     }
@@ -131,16 +149,19 @@ final class TestAccountDb implements AutoCloseable {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountLoginStatePO.class);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), AccountTwoFactorPO.class);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), TwoFactorEnrollmentPO.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "test"), LoginThrottlePO.class);
         configuration.addMapper(AccountMapper.class);
         configuration.addMapper(AccountLoginStateMapper.class);
         configuration.addMapper(AccountTwoFactorMapper.class);
         configuration.addMapper(TwoFactorEnrollmentMapper.class);
+        configuration.addMapper(LoginThrottleMapper.class);
         this.factory = new MybatisSqlSessionFactoryBuilder().build(configuration);
         try (SqlSession session = factory.openSession(true)) {
             session.getConnection().createStatement().execute(DDL);
             session.getConnection().createStatement().execute(LOGIN_STATE_DDL);
             session.getConnection().createStatement().execute(TWO_FACTOR_DDL);
             session.getConnection().createStatement().execute(ENROLLMENT_DDL);
+            session.getConnection().createStatement().execute(LOGIN_THROTTLE_DDL);
         } catch (SQLException e) {
             throw new IllegalStateException("建表失败", e);
         }
@@ -166,6 +187,14 @@ final class TestAccountDb implements AutoCloseable {
 
     TwoFactorEnrollmentMapper enrollmentMapper() {
         return session().getMapper(TwoFactorEnrollmentMapper.class);
+    }
+
+    LoginThrottleMapper throttleMapper() {
+        return session().getMapper(LoginThrottleMapper.class);
+    }
+
+    LoginThrottlePO selectThrottle(String account) {
+        return throttleMapper().selectById(account);
     }
 
     AccountTwoFactorPO selectTwoFactor(String account) {

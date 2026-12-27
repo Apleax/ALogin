@@ -25,8 +25,10 @@ import xyz.apleax.ALogin.PO.TwoFactorEnrollmentPO;
 import xyz.apleax.ALogin.SQL.Service.IAccountTwoFactorService;
 import xyz.apleax.ALogin.SQL.Service.ITwoFactorEnrollmentService;
 import xyz.apleax.ALogin.Service.Account.Argon2Gate;
+import xyz.apleax.ALogin.Service.Account.LoginThrottleService;
 import xyz.apleax.ALogin.Service.Account.LoginSessionCompleter;
 import xyz.apleax.ALogin.Service.Account.PepperService;
+import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.Util.Encrypt.EncryptorSelector;
 import xyz.apleax.ALogin.Util.Encrypt.PasswordEncryptor;
 import xyz.apleax.ALogin.VO.TwoFactorSetupResponseVO;
@@ -66,7 +68,7 @@ public class TwoFactorService {
     private final Argon2Gate argon2Gate;
     private final TotpService totp;
     private final TwoFactorKeyService keys;
-    private final QrCodeService qr;
+    private final LoginThrottleService throttle;
     private final TwoFactorKeyProperties properties;
     private final TwoFactorAttemptGuard attemptGuard;
     private final TwoFactorChallengeService challenges;
@@ -119,14 +121,14 @@ public class TwoFactorService {
                             Argon2Gate argon2Gate,
                             TotpService totp,
                             TwoFactorKeyService keys,
-                            QrCodeService qr,
+                            LoginThrottleService throttle,
                             TwoFactorKeyProperties properties,
                             TwoFactorAttemptGuard attemptGuard,
                             TwoFactorChallengeService challenges,
                             AccountLockGuard accountLock,
                             LoginSessionCompleter sessionCompleter) {
         this(activeRepo, pendingRepo, accountCache, encryptorSelector, encryptor, pepper, argon2Gate,
-                totp, keys, qr, properties, attemptGuard, challenges, accountLock, sessionCompleter,
+                totp, keys, throttle, properties, attemptGuard, challenges, accountLock, sessionCompleter,
                 Clock.systemUTC(), TwoFactorService::executeInTransaction);
     }
 
@@ -142,7 +144,7 @@ public class TwoFactorService {
                             Argon2Gate argon2Gate,
                             TotpService totp,
                             TwoFactorKeyService keys,
-                            QrCodeService qr,
+                            LoginThrottleService throttle,
                             TwoFactorKeyProperties properties,
                             TwoFactorAttemptGuard attemptGuard,
                             TwoFactorChallengeService challenges,
@@ -159,7 +161,7 @@ public class TwoFactorService {
         this.argon2Gate = argon2Gate;
         this.totp = totp;
         this.keys = keys;
-        this.qr = qr;
+        this.throttle = throttle;
         this.properties = properties;
         this.attemptGuard = attemptGuard;
         this.challenges = challenges;
@@ -181,7 +183,7 @@ public class TwoFactorService {
                                            Argon2Gate argon2Gate,
                                            TotpService totp,
                                            TwoFactorKeyService keys,
-                                           QrCodeService qr,
+                                           LoginThrottleService throttle,
                                            TwoFactorKeyProperties properties,
                                            TwoFactorAttemptGuard attemptGuard,
                                            TwoFactorChallengeService challenges,
@@ -189,7 +191,8 @@ public class TwoFactorService {
                                            LoginSessionCompleter sessionCompleter,
                                            Clock clock) {
         return new TwoFactorService(activeRepo, pendingRepo, accountCache, encryptorSelector, encryptor, pepper,
-                argon2Gate, totp, keys, qr, properties, attemptGuard, challenges, accountLock, sessionCompleter, clock,
+                argon2Gate, totp, keys, throttle, properties, attemptGuard, challenges, accountLock, sessionCompleter,
+                clock,
                 action -> action.run());
     }
 
@@ -215,12 +218,25 @@ public class TwoFactorService {
     }
 
     /**
-     * 发起绑定或换绑。当前密码校验在锁外完成（含 Argon2），不得把慢哈希包进账号锁或长事务。
+     * 发起绑定或换绑。当前密码校验在锁外完成（含 Argon2），必须与登录共享账号/IP失败限流；
+     * 不得把慢哈希包进账号锁或长事务。
      */
-    public TwoFactorSetupResponseVO beginSetup(String account, TwoFactorSetupVO request) {
-        if (request == null) throw ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
+    public TwoFactorSetupResponseVO beginSetup(String account, TwoFactorSetupVO request, String realIp) {
+        if (request == null || request.getPassword() == null || request.getPassword().isEmpty()) {
+            throw ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
+        }
+        if (!ClientIp.isValid(realIp)) {
+            log.warn("双因素绑定请求缺少合法客户端IP，已拒绝，len={}", realIp == null ? 0 : realIp.length());
+            throw ApiException.of(ErrorCode.IP_UNAVAILABLE);
+        }
         AccountPO accountPO = requireAccount(account);
-        verifyCurrentPassword(accountPO, request.getPassword());
+        throttle.assertIpNotCooling(realIp);
+        String verifyCode = request.getVerifyCode();
+        if (verifyCode != null && !verifyCode.isBlank()) {
+            throttle.recordChallengeVerified(account, accountPO.getEmail(), verifyCode);
+        }
+        throttle.assertPasswordAttempt(account, LoginDevice.WEB_PC, realIp);
+        verifyCurrentPassword(account, accountPO, request.getPassword(), realIp);
 
         return accountLock.withLock(account, () -> {
             AccountTwoFactorPO active = activeRepo.getById(account);
@@ -235,13 +251,7 @@ public class TwoFactorService {
             TwoFactorKeyService.EncryptedSecret sealed =
                     keys.encrypt(account, credentialId, PURPOSE_PENDING, secret);
             String label = accountPO.getEmail() == null ? account : accountPO.getEmail();
-            String qrImage;
-            try {
-                qrImage = qr.dataUrl(totp.otpauthUri(properties.issuer(), label, secret));
-            } catch (RuntimeException e) {
-                log.error("生成双因素绑定二维码失败，account={}", account);
-                throw ApiException.of(ErrorCode.INTERNAL_ERROR);
-            }
+            String otpauthUri = totp.otpauthUri(properties.issuer(), label, secret);
             long now = clock.millis();
             long expiresAt = now + SETUP_TTL_MILLIS;
             TwoFactorEnrollmentPO pending = new TwoFactorEnrollmentPO();
@@ -259,7 +269,7 @@ public class TwoFactorService {
             }
             log.info("已生成双因素待确认凭据，account={}，replacing={}，expiresAt={}",
                     account, active != null, expiresAt);
-            return new TwoFactorSetupResponseVO(secret, qrImage, expiresAt);
+            return new TwoFactorSetupResponseVO(secret, otpauthUri, expiresAt);
         });
     }
 
@@ -502,7 +512,7 @@ public class TwoFactorService {
         }
     }
 
-    private void verifyCurrentPassword(AccountPO accountPO, String rawPassword) {
+    private void verifyCurrentPassword(String account, AccountPO accountPO, String rawPassword, String realIp) {
         if (rawPassword == null || rawPassword.isEmpty()) throw ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
         String storedPassword = accountPO.getPassword();
         String storedSalt = accountPO.getSalt();
@@ -527,8 +537,24 @@ public class TwoFactorService {
                 : argon2Gate.call(() -> actual.encrypt(rawPassword, storedSalt, secret));
         if (hashed == null || !MessageDigest.isEqual(storedPassword.getBytes(StandardCharsets.UTF_8),
                 hashed.getBytes(StandardCharsets.UTF_8))) {
-            throw ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
+            throw recordSetupPasswordFailure(account, realIp);
         }
+        throttle.recordSuccess(account);
+    }
+
+    /**
+     * 当前密码错误复用登录限流状态机：普通失败仍对 Setup 返回 401017；挑战、锁定与 IP 冷却原样上抛。
+     */
+    private ApiException recordSetupPasswordFailure(String account, String realIp) {
+        try {
+            throttle.recordPasswordFailure(account, LoginDevice.WEB_PC, realIp, AccountType.EMAIL);
+        } catch (ApiException e) {
+            if (e.errorCode() == ErrorCode.CREDENTIAL_MISMATCH) {
+                return ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
+            }
+            throw e;
+        }
+        return ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);
     }
 
     private AccountPO requireAccount(String account) {

@@ -9,11 +9,13 @@ import org.noear.solon.core.handle.Context;
 import org.noear.solon.core.handle.MethodType;
 import org.noear.solon.core.handle.Result;
 import org.noear.solon.validation.annotation.Valid;
+import xyz.apleax.ALogin.Config.ClientIpProperties;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.Service.Remote.UserService;
 import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorService;
 import xyz.apleax.ALogin.Util.ApiResults;
+import xyz.apleax.ALogin.Util.ClientIp;
 import xyz.apleax.ALogin.VO.TwoFactorCodeVO;
 import xyz.apleax.ALogin.VO.TwoFactorLoginVerifyVO;
 import xyz.apleax.ALogin.VO.TwoFactorSetupResponseVO;
@@ -39,11 +41,11 @@ public class TwoFactorController {
     }
 
     @Mapping(path = "/TwoFactor/Setup", method = MethodType.POST,
-            name = "发起双因素绑定", description = "校验当前密码（换绑还需当前动态码）后返回一次性二维码与手输密钥")
+            name = "发起双因素绑定", description = "校验当前密码（换绑还需当前动态码）后返回一次性 otpauth URI 与手输密钥")
     public Result<TwoFactorSetupResponseVO> setup(TwoFactorSetupVO request, Context ctx) {
         noStore(ctx);
         String account = StpUtil.getLoginIdAsString();
-        return ApiResults.ok(twoFactorService.beginSetup(account, request));
+        return ApiResults.ok(twoFactorService.beginSetup(account, request, resolveClientIp(ctx)));
     }
 
     @Mapping(path = "/TwoFactor/Confirm", method = MethodType.POST,
@@ -78,5 +80,13 @@ public class TwoFactorController {
         if (ctx == null) return;
         ctx.headerSet("Cache-Control", "no-store");
         ctx.headerSet("Pragma", "no-cache");
+    }
+
+    private static String resolveClientIp(Context ctx) {
+        if (ctx == null) return null;
+        return ClientIp.resolve(ctx.remoteIp(),
+                ctx.header(ClientIp.HEADER_FORWARDED_FOR),
+                ctx.header(ClientIp.HEADER_REAL_IP),
+                ClientIpProperties.trustedProxies());
     }
 }

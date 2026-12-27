@@ -30,8 +30,8 @@ import xyz.apleax.ALogin.POJO.VerifyCodePOJO;
 import xyz.apleax.ALogin.PO.UserConfigPO;
 import xyz.apleax.ALogin.SQL.Service.IAccountTwoFactorService;
 import xyz.apleax.ALogin.SQL.Service.ITwoFactorEnrollmentService;
+import xyz.apleax.ALogin.SQL.Service.Impl.ILoginThrottleServiceImpl;
 import xyz.apleax.ALogin.Service.TwoFactor.AccountLockGuard;
-import xyz.apleax.ALogin.Service.TwoFactor.QrCodeService;
 import xyz.apleax.ALogin.Service.TwoFactor.TotpService;
 import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorAttemptGuard;
 import xyz.apleax.ALogin.Service.TwoFactor.TwoFactorChallengeService;
@@ -54,6 +54,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -82,6 +83,9 @@ class TwoFactorServiceTest {
     private TotpService totp;
     private TwoFactorService service;
     private LoginServiceImpl loginService;
+    private LoginThrottleService throttle;
+    private final AtomicReference<String> sentCode = new AtomicReference<>();
+    private Cache<String, IpThrottleState> ipThrottle;
     private LoadingCache<String, AccountPO> accountCache;
     private IAccountTwoFactorService activeRepo;
     private Boolean originalConcurrent;
@@ -102,6 +106,7 @@ class TwoFactorServiceTest {
                 .setDynamicActiveTimeout(true).setAutoRenew(true);
         SaTokenContextMockUtil.setMockContext();
         clock = new TestClock(1_800_000_000_000L);
+        sentCode.set(null);
         db = new TestAccountDb();
         insertAccount(ACCOUNT, EMAIL);
         accountCache = Caffeine.newBuilder().maximumSize(32).build(db::selectByAccount);
@@ -144,16 +149,21 @@ class TwoFactorServiceTest {
         AccountLockGuard accountLock = new AccountLockGuard();
         AccountLoginStateService loginState = new AccountLoginStateService(db.loginStateService());
         LoginSessionCompleter completer = new LoginSessionCompleter(loginState);
-        service = TwoFactorService.forTest(activeRepo, pendingRepo, accountCache, selector, fakeArgon, pepper, gate,
-                totp, keys, new QrCodeService(), new TwoFactorKeyProperties(), guard, challenges, accountLock,
-                completer, clock);
-
-        Cache<String, IpThrottleState> ipThrottle = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(10)).build();
+        ipThrottle = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(10)).build();
         Cache<String, IpSendQuota> ipQuota = Caffeine.newBuilder().expireAfterWrite(Duration.ofHours(24)).build();
         LoadingCache<VerifyCodeKey, VerifyCodePOJO> codes = Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(30))
                 .build(key -> new VerifyCodePOJO("ABCD", null));
-        LoginThrottleService throttle = new LoginThrottleService(null, new LoginThrottleProperties(), accountCache,
+        ILoginThrottleServiceImpl throttleStore = new ILoginThrottleServiceImpl();
+        throttleStore.setBaseMapper(db.throttleMapper());
+        throttle = new LoginThrottleService(throttleStore, new EnabledThrottleProperties(), accountCache,
                 ipThrottle, ipQuota, codes, new VerifyCodeQuotaService(new VerifyCodeRateLimitProperties()));
+        throttle.setClock(clock::millis);
+        throttle.setVerifyCodeSender((email, code) -> {
+            sentCode.set(code);
+            return true;
+        });
+        service = TwoFactorService.forTest(activeRepo, pendingRepo, accountCache, selector, fakeArgon, pepper, gate,
+                totp, keys, throttle, new TwoFactorKeyProperties(), guard, challenges, accountLock, completer, clock);
         loginService = new LoginServiceImpl(accountCache, indexCache, fakeArgon, selector, pepper, gate, throttle,
                 new PepperUpgradeWriter(db.accountService(null), accountCache), loginState, service, accountLock, completer);
     }
@@ -172,12 +182,13 @@ class TwoFactorServiceTest {
     void setupOnlyEnablesAfterValidConfirmationAndRejectsWrongCurrentPassword() {
         TwoFactorSetupVO wrong = setupRequest("wrong-password", null);
         assertEquals(ErrorCode.CURRENT_PASSWORD_INVALID, assertThrows(ApiException.class,
-                () -> service.beginSetup(ACCOUNT, wrong)).errorCode());
+                () -> service.beginSetup(ACCOUNT, wrong, IP)).errorCode());
         assertNull(db.selectEnrollment(ACCOUNT));
 
-        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null));
-        assertTrue(material.qrImageDataUrl().startsWith("data:image/png;base64,"));
-        assertFalse(service.isEnabled(ACCOUNT), "生成二维码但不确认时绝不能生效");
+        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP);
+        assertEquals(totp.otpauthUri("ALogin", EMAIL, material.manualKey()), material.otpauthUri());
+        assertFalse(material.otpauthUri().startsWith("data:image/"), "后端只返回标准 otpauth URI，不再生成图片");
+        assertFalse(service.isEnabled(ACCOUNT), "生成绑定材料但不确认时绝不能生效");
         assertNotNull(db.selectEnrollment(ACCOUNT));
         assertNull(db.selectTwoFactor(ACCOUNT));
         assertEquals(EMAIL, accountCache.get(ACCOUNT).getEmail());
@@ -295,7 +306,7 @@ class TwoFactorServiceTest {
         assertEquals(ACCOUNT, StpUtil.getLoginIdByToken(mobile.getTokenValue()));
         assertEquals(mobile.getTokenValue(), StpUtil.getTokenValue(), "当前上下文应为最近登录的移动端会话");
 
-        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null));
+        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP);
         service.confirm(ACCOUNT, totp.codeAt(material.manualKey(), totp.currentStep()));
         assertNull(StpUtil.getLoginIdByToken(pc.getTokenValue()), "开启 2FA 后其他已登录会话必须失效");
         assertEquals(ACCOUNT, StpUtil.getLoginIdByToken(mobile.getTokenValue()), "当前会话保留");
@@ -307,9 +318,9 @@ class TwoFactorServiceTest {
         String oldCredentialId = db.selectTwoFactor(ACCOUNT).getCredentialId();
         clock.advanceSeconds(30);
         assertEquals(ErrorCode.TWO_FACTOR_INVALID, assertThrows(ApiException.class,
-                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null))).errorCode());
+                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP)).errorCode());
         TwoFactorSetupResponseVO next = service.beginSetup(ACCOUNT, setupRequest(PASSWORD,
-                totp.codeAt(oldSecret, totp.currentStep())));
+                totp.codeAt(oldSecret, totp.currentStep())), IP);
         assertNotEquals(oldSecret, next.manualKey());
         assertThrows(ApiException.class,
                 () -> service.confirm(ACCOUNT, totp.codeAt(oldSecret, totp.currentStep())));
@@ -381,8 +392,68 @@ class TwoFactorServiceTest {
         assertThrows(ApiException.class, () -> service.verifyLogin(tokenB, totp.codeAt(secret, totp.currentStep())));
     }
 
+    @Test
+    void setupPasswordFailuresShareLoginThrottleChallengeLockAndReset() {
+        for (int i = 0; i < 2; i++) {
+            ApiException wrong = assertThrows(ApiException.class,
+                    () -> service.beginSetup(ACCOUNT, setupRequest("wrong-password", null), IP));
+            assertEquals(ErrorCode.CURRENT_PASSWORD_INVALID, wrong.errorCode());
+            assertNull(db.selectEnrollment(ACCOUNT), "密码错误不得生成待确认材料");
+        }
+        assertNotNull(db.selectThrottle(ACCOUNT));
+        assertEquals(2, db.selectThrottle(ACCOUNT).getFailCount());
+        assertEquals(IP, db.selectThrottle(ACCOUNT).getLastFailIp(), "Setup 的失败必须计入同一账号/IP限流");
+
+        ApiException third = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest("wrong-password", null), IP));
+        assertEquals(ErrorCode.LOGIN_CHALLENGE_REQUIRED, third.errorCode());
+        Map<?, ?> challengeData = (Map<?, ?>) third.data();
+        assertEquals("t***@test.local", challengeData.get("email"));
+        assertEquals(true, challengeData.get("codeSent"));
+        assertEquals(60L, challengeData.get("retryAfterSeconds"));
+        String emailCode = sentCode.get();
+        assertNotNull(emailCode);
+
+        ApiException noCode = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP));
+        assertEquals(ErrorCode.LOGIN_CHALLENGE_REQUIRED, noCode.errorCode());
+        assertEquals(false, ((Map<?, ?>) noCode.data()).get("codeSent"));
+        assertNull(db.selectEnrollment(ACCOUNT), "限流挑战态不得生成绑定材料");
+
+        TwoFactorSetupVO withCode = setupRequest("wrong-password", null);
+        withCode.setVerifyCode(emailCode);
+        ApiException wrongAfterCode = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, withCode, IP));
+        assertEquals(ErrorCode.CURRENT_PASSWORD_INVALID, wrongAfterCode.errorCode());
+
+        ApiException lockedFailure = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest("wrong-password", null), IP));
+        assertEquals(ErrorCode.LOGIN_LOCKED, lockedFailure.errorCode());
+        ApiException lockedCorrect = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP));
+        assertEquals(ErrorCode.LOGIN_LOCKED, lockedCorrect.errorCode(), "锁定期间正确密码也须等待");
+        assertNull(db.selectEnrollment(ACCOUNT));
+
+        clock.advanceSeconds(601);
+        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP);
+        assertTrue(material.otpauthUri().startsWith("otpauth://totp/"));
+        assertNull(db.selectThrottle(ACCOUNT), "正确密码成功清除账号限流行");
+    }
+
+    @Test
+    void setupHonorsExistingIpCooldownAndRejectsUnavailableClientIp() {
+        ipThrottle.put(IP, new IpThrottleState(clock.millis(), 10, clock.millis() + 120_000L));
+        ApiException cooling = assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP));
+        assertEquals(ErrorCode.LOGIN_IP_THROTTLED, cooling.errorCode());
+        assertEquals(120L, ((Map<?, ?>) cooling.data()).get("retryAfterSeconds"));
+        assertEquals(ErrorCode.IP_UNAVAILABLE, assertThrows(ApiException.class,
+                () -> service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), null)).errorCode());
+        assertNull(db.selectEnrollment(ACCOUNT), "限流或非法IP拒绝不得生成绑定材料");
+    }
+
     private String enableWithCurrentSession() {
-        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null));
+        TwoFactorSetupResponseVO material = service.beginSetup(ACCOUNT, setupRequest(PASSWORD, null), IP);
         service.confirm(ACCOUNT, totp.codeAt(material.manualKey(), totp.currentStep()));
         return material.manualKey();
     }
@@ -419,6 +490,13 @@ class TwoFactorServiceTest {
         po.setRegistrationTime(clock.millis() / 1000);
         po.setMcUuid(UUID.randomUUID());
         assertEquals(1, db.mapper().insert(po));
+    }
+
+    private static final class EnabledThrottleProperties extends LoginThrottleProperties {
+        @Override
+        public boolean enabled() {
+            return true;
+        }
     }
 
     private static final class TestClock extends Clock {
