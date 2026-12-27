@@ -249,7 +249,7 @@ public class LoginCommand extends Command implements LifecycleBean {
                     : argon2Gate.call(() -> chosen.encrypt(passwordStr, accountPO.getSalt(), secret));
             if (!accountPO.getPassword().equals(passwordHex)) {
                 // 由限流服务按 §3.2 判定：普通失败 401005；第 3 次失败直接锁定 429002。契约上总是抛异常。
-                throttle.recordPasswordFailure(account, LoginDevice.GAME, realIp);
+                throttle.recordAdmittedPasswordFailure(account, LoginDevice.GAME, realIp, AccountType.EMAIL);
                 // 防御：正常不可达；文案与"未知邮箱"分支必须完全一致（B3-2）
                 player.sendMessage(credentialMismatchMessage());
                 return;

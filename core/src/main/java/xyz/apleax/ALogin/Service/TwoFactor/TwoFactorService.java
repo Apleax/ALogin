@@ -547,7 +547,7 @@ public class TwoFactorService {
      */
     private ApiException recordSetupPasswordFailure(String account, String realIp) {
         try {
-            throttle.recordPasswordFailure(account, LoginDevice.WEB_PC, realIp, AccountType.EMAIL);
+            throttle.recordAdmittedPasswordFailure(account, LoginDevice.WEB_PC, realIp, AccountType.EMAIL);
         } catch (ApiException e) {
             if (e.errorCode() == ErrorCode.CREDENTIAL_MISMATCH) {
                 return ApiException.of(ErrorCode.CURRENT_PASSWORD_INVALID);

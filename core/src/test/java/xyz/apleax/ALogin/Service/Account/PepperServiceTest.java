@@ -428,7 +428,10 @@ class PepperServiceTest {
     // ===== 工具 =====
 
     private static boolean filesystemHasDosReadonly() {
-        return FileSystems.getDefault().supportedFileAttributeViews().contains("dos");
+        // DOS readonly 只阻止 Windows 覆盖/删除；类 Unix 的原子替换只受目录写权限约束，
+        // 即使文件带 readonly 位也能成功轮换，无法用该属性注入写失败。仅在 Windows 执行。
+        return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
+                && FileSystems.getDefault().supportedFileAttributeViews().contains("dos");
     }
 
     private PepperFile readPersisted() throws IOException {

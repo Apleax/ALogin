@@ -432,6 +432,9 @@ public class LoginThrottleService {
      * <p>
      * 本方法<b>总是</b>以 {@link ApiException} 结束：401005（普通失败）/ 401012（触发挑战）/ 429002（锁定）。
      * 调用方直接让它冒泡即可，不要吞掉。
+     * <p>
+     * 这里是带"挑战态不验密、不计数"防御的兼容直调入口；真实登录/绑定流程通过准入后必须使用
+     * {@link #recordAdmittedPasswordFailure}，否则并发在途失败会被挑战态二次判断误丢。
      *
      * @param account     账号
      * @param device      设备类型；非网页端（game，或 null/未知）第 3 次失败直接锁定，不进入挑战态
@@ -448,6 +451,32 @@ public class LoginThrottleService {
             // 防御：正常流程中 assertPasswordAttempt 已拦截；这里不计数，保持"不验密、不计数"
             throw challengeRequiredError(emailOf(account), resendCooldownSeconds(row, now));
         }
+        recordPasswordFailureAfterGuard(account, device, ip, type, now, row);
+    }
+
+    /**
+     * 记录一次已通过 {@code assertPasswordAttempt} 准入的密码错误。
+     * <p>
+     * 并发中可能有多个请求在账号进入挑战态前都已通过准入并完成验密；它们都是真实的密码失败，
+     * 必须全部计入，不能因二次读取时看到别的请求已置挑战态而丢弃。因此本入口不再做
+     * "挑战态未验证就直接返回"的防御判断；该防御只属于未经过准入的
+     * {@link #recordPasswordFailure} 直调。业务调用方必须先 assert，再调用本方法。
+     * 本方法同样总是以 {@link ApiException} 结束。
+     */
+    public void recordAdmittedPasswordFailure(String account, LoginDevice device, String ip, AccountType accountType) {
+        AccountType type = accountType == null ? AccountType.EMAIL : accountType;
+        if (account == null) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        if (!settings.enabled()) throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, type.getValue());
+        long now = clock.getAsLong();
+        LoginThrottlePO row = findFresh(account, now);
+        recordPasswordFailureAfterGuard(account, device, ip, type, now, row);
+    }
+
+    /**
+     * 已确认需要计入的密码失败：IP计数、宽限期分支或窗口原子累加，并给出本次响应。
+     */
+    private void recordPasswordFailureAfterGuard(String account, LoginDevice device, String ip, AccountType type,
+                                                  long now, LoginThrottlePO row) {
         recordIpFailure(ip, now);
         if (row != null && inGrace(row, now)) {
             throw recordChallengeFailure(account, type, now);

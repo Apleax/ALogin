@@ -520,7 +520,8 @@ class LoginThrottleServiceTest {
                 futures.add(pool.submit(() -> {
                     start.await();
                     try {
-                        service.recordPasswordFailure("c1", LoginDevice.WEB_PC, IP, AccountType.EMAIL);
+                        // 真实登录在 assertPasswordAttempt 准入后才验密并记录；并发中其他请求已进入挑战态也不能丢掉在途失败。
+                        service.recordAdmittedPasswordFailure("c1", LoginDevice.WEB_PC, IP, AccountType.EMAIL);
                         return ErrorCode.SUCCEED;
                     } catch (ApiException e) {
                         return e.errorCode();

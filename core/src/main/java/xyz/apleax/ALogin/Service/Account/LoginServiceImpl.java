@@ -209,7 +209,7 @@ public class LoginServiceImpl {
             log.debug("登录失败：密码错误，account={}", account);
             // 由限流服务决定错误码并落计数：普通失败 401005；第 3 次 401012（并发码）；锁定 429002。
             // 契约上该方法总是抛异常，让它冒泡。
-            throttle.recordPasswordFailure(account, device, realIp, accountType);
+            throttle.recordAdmittedPasswordFailure(account, device, realIp, accountType);
             // 防御：若实现被改成不抛，仍按 401005 失败，绝不落到成功路径
             throw ApiException.of(ErrorCode.CREDENTIAL_MISMATCH, accountType.getValue());
         }
