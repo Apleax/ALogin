@@ -1,15 +1,16 @@
 -- ============================================================================
--- ALogin 手工迁移脚本（SQL Server 2016+）：已有 1.8.0 基线表的老库 -> data_version = 5
+-- ALogin 手工迁移脚本（SQL Server 2016+）：已有 1.8.0 基线表的老库 -> data_version = 6
 --
--- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4 / migrateV5。
+-- 对应自动迁移 xyz.apleax.ALogin.SQL.Migrate.DatabaseSchemaManager 的 migrateV2 / migrateV3 / migrateV4 / migrateV5 / migrateV6。
 --
 -- 适用前提：
 --   * 库里已存在 1.8.0 基线表：account、skin、skin_library、user_config、login_throttle；
 --     account 已有 pepper_version / properties / last_login_ip / avatar 等列，skin 已有 avatar 列。
 --   * 需要补齐 data_version、player_playtime、playtime_session、account_login_state、skin.properties，
---     以及 v5 的双因素认证表 account_two_factor、two_factor_enrollment。
+--     以及 v5 的双因素认证表 account_two_factor、two_factor_enrollment；v6 为 account_two_factor 增加
+--     enabled 启停列（保留绑定凭据：enabled=1 才强制 TOTP 登录，0=暂停但仍保留凭据）。
 --   * 新空库不要执行本脚本：请直接执行 SQL/sqlserver/*.sql（最新完整结构）。
---   * 版本说明：早先规划的 v5“删除 account 旧列”只是未落地计划，已顺延；实际 v5 = 双因素认证表。
+--   * 版本说明：早先规划的 v5“删除 account 旧列”只是未落地计划，已顺延；实际 v5 = 双因素认证表，v6 = account_two_factor.enabled。
 --     本脚本不删除任何 account 旧列（last_login_ip / properties / avatar 均保留）。
 --
 -- 执行方式（务必先备份；选中目标数据库后执行整个文件）：
@@ -25,7 +26,8 @@
 --   * 建表、加列、建索引均先查系统视图/函数（OBJECT_ID、COL_LENGTH、sys.indexes），已存在则跳过；
 --   * 回填只在目标行缺失（account_login_state）或为 NULL（skin.properties）时写入，不覆盖已有值；
 --   * data_version(id=1) 有则 UPDATE、无则 INSERT，始终单行。
---   * 已由上一版脚本升到 4 的库可直接重跑本脚本：已有表/列跳过，补建 v5 两表并把版本置为 5。
+--   * 已由上一版脚本升到 4 或 5 的库可直接重跑本脚本：已有表/列跳过（旧 v5 表缺 enabled 时由第 3.6 步补列），
+--     补齐 v5/v6 并把版本置为 6。
 --
 -- 事务：整个脚本在一个事务里，XACT_ABORT ON + TRY/CATCH；任何一步失败都会回滚本次执行的全部改动，
 --   修正原因（权限、磁盘、连接中断等）后直接重跑即可，不会留下“建了一半”的结构。
@@ -147,6 +149,8 @@ BEGIN TRY
     -- 3.5) v5：TOTP 双因素认证表 account_two_factor、two_factor_enrollment
     --      （DDL 与 DatabaseSchemaManager.createAccountTwoFactorSql / createTwoFactorEnrollmentSql 完全一致）
     --      两表均按 account 主键并外键引用 account(account) ON DELETE CASCADE ON UPDATE CASCADE。
+    --      新建的 account_two_factor 已含 v6 的 enabled 列（最新完整定义）；已存在的旧 v5 表（7 列、无 enabled）
+    --      由 IF OBJECT_ID IS NULL 跳过后交给下一步 3.6 补列。
     -- ------------------------------------------------------------------------
     IF OBJECT_ID(N'account_two_factor', N'U') IS NULL
     BEGIN
@@ -159,11 +163,25 @@ BEGIN TRY
             last_used_step    BIGINT         NULL,
             created_at        BIGINT         NOT NULL,
             updated_at        BIGINT         NOT NULL,
+            enabled           BIT            NOT NULL CONSTRAINT df_account_two_factor_enabled DEFAULT 1 CONSTRAINT ck_account_two_factor_enabled CHECK (enabled IN (0, 1)),
             CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
             CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
             CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
                 ON DELETE CASCADE ON UPDATE CASCADE
         );
+    END;
+
+    -- ------------------------------------------------------------------------
+    -- 3.6) v6：account_two_factor 增加 enabled 启停列（有行=enabled 绑定，enabled=1 才强制登录；解绑才删行）
+    --      列不存在才 ALTER（3.5 按最新定义新建、或已跑过本脚本时跳过）；
+    --      列定义与 DatabaseSchemaManager.alterAccountTwoFactorAddEnabledSql 完全一致：
+    --      单条 ALTER 追加 NOT NULL 的 BIT 列，同时建默认约束 1 与 CHECK(0/1)；列追加在 updated_at 之后，
+    --      与最新 DDL 的列顺序/默认约束名/CHECK 名一致。旧 v5 表已有行取默认值 1（启用），不逐行 UPDATE。
+    --      只引用新列自身的列级约束，不在此批次后续语句里直接 SELECT/UPDATE enabled，无需 sp_executesql。
+    -- ------------------------------------------------------------------------
+    IF COL_LENGTH(N'account_two_factor', N'enabled') IS NULL
+    BEGIN
+        ALTER TABLE account_two_factor ADD enabled BIT NOT NULL CONSTRAINT df_account_two_factor_enabled DEFAULT 1 CONSTRAINT ck_account_two_factor_enabled CHECK (enabled IN (0, 1));
     END;
 
     IF OBJECT_ID(N'two_factor_enrollment', N'U') IS NULL
@@ -208,11 +226,11 @@ BEGIN TRY
      WHERE s.properties IS NULL
        AND a.properties IS NOT NULL;';
 
-    -- 4.3 data_version 置为 5：有 id=1 行则更新，没有则插入，始终只有这一行。
+    -- 4.3 data_version 置为 6：有 id=1 行则更新，没有则插入，始终只有这一行。
     IF EXISTS (SELECT 1 FROM data_version WHERE id = 1)
-        UPDATE data_version SET version = 5 WHERE id = 1;
+        UPDATE data_version SET version = 6 WHERE id = 1;
     ELSE
-        INSERT INTO data_version (id, version) VALUES (1, 5);
+        INSERT INTO data_version (id, version) VALUES (1, 6);
 
     COMMIT TRANSACTION;
 END TRY

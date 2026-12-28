@@ -7,7 +7,7 @@
     <parent>
         <groupId>org.noear</groupId>
         <artifactId>solon-parent</artifactId>
-        <version>4.1.1</version>
+        <version>4.2.0</version>
         <relativePath/>
     </parent>
 
@@ -50,9 +50,6 @@
         <minestom.version>2026.12.07b-26.3</minestom.version>
         <adventure-text-minimessage.version>5.2.0</adventure-text-minimessage.version>
         <damibus.version>2.0.5</damibus.version>
-        <!-- R-07/B1-1 本地补丁：非上游发布版，必须先执行 libs/smart-http-common-patch/build.py
-             安装到本地仓库；缺失时构建失败，不会静默回退到未打补丁的 2.5.22。 -->
-        <smart-http-common.version>2.5.22-alogin.1</smart-http-common.version>
     </properties>
 
     <dependencyManagement>
@@ -126,13 +123,6 @@
                 <groupId>cn.dev33</groupId>
                 <artifactId>sa-token-solon-plugin</artifactId>
                 <version>${sa-token.version}</version>
-            </dependency>
-            <!-- R-07/B1-1：smart-http-common 本地补丁版（PostInputStream.read 无进展递归 StackOverflowError）。
-                 源码/构建脚本/已构建 jar 见 libs/smart-http-common-patch/；自定义版本号锁定，禁止回退上游 2.5.22。 -->
-            <dependency>
-                <groupId>org.noear</groupId>
-                <artifactId>smart-http-common</artifactId>
-                <version>${smart-http-common.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.google.code.gson</groupId>

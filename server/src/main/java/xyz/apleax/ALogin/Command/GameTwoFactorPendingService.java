@@ -8,7 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 游戏内 /l 已通过密码、等待 /l code 的玩家级待验证状态（只存内存，不暴露挑战令牌）。
+ * 游戏内 /l 已通过密码、等待 /code 的玩家级待验证状态（只存内存，不暴露挑战令牌）。
  * 玩家下线由断线监听器清理；重复发起密码登录会替换该玩家旧状态。
  *
  * @author Apleax

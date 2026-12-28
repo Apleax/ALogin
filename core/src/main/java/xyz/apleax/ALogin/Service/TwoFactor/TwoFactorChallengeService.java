@@ -90,7 +90,7 @@ public class TwoFactorChallengeService {
     }
 
     /**
-     * 开启、换绑、关闭或重置密码时作废该账号全部未完成挑战。
+     * 首次开启、暂停/恢复、解绑或重置密码时作废该账号全部未完成挑战。
      */
     public synchronized void invalidateAccount(String account) {
         challenges.entrySet().removeIf(entry -> entry.getValue().data.account().equals(account));

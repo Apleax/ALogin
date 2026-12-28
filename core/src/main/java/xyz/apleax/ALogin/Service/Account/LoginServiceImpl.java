@@ -221,7 +221,10 @@ public class LoginServiceImpl {
         // 红队 A#1：升级用 CAS 守卫，登录期间密码被重置时放弃升级、保留新密码）
         upgradePepperIfNeeded(account, rawPassword, storedPassword, storedSalt, pepperVersion, storedAlgorithm);
 
-        if (twoFactorService == null) {
+        // 基岩版经 Geyser 切到验证器会导致游戏重载/断线：仅对 Account 层用共享密钥验证通过的
+        // Geyser 内部代发（internalProxy）且设备为 GAME 的表单密码登录豁免 TOTP 第二步。
+        // 普通网页、普通游戏密码登录（含 Java /l）以及伪造/校验失败的头都仍走下方强制 2FA。
+        if (twoFactorService == null || isTrustedGeyserPasswordLogin(loginBO, device)) {
             return sessionCompleter.completePasswordLogin(account, accountType, device,
                     loginBO.isInternalProxy(), realIp, token, true);
         }
@@ -240,6 +243,14 @@ public class LoginServiceImpl {
             return sessionCompleter.completePasswordLogin(account, accountType, device,
                     loginBO.isInternalProxy(), realIp, token, true);
         });
+    }
+
+    /**
+     * 受信任 Geyser 表单密码登录是否豁免 TOTP：{@code internalProxy} 只能由 Account 层验证共享密钥后置位，
+     * 此处再要求设备为 GAME，避免将该标记误用于网页会话。普通客户端无法在请求体自报该字段。
+     */
+    private static boolean isTrustedGeyserPasswordLogin(LoginBO loginBO, LoginDevice device) {
+        return loginBO.isInternalProxy() && device == LoginDevice.GAME;
     }
 
     /**
