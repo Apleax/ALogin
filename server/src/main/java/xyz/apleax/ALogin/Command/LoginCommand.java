@@ -10,9 +10,6 @@ import net.minestom.server.command.ArgumentParserType;
 import net.minestom.server.command.CommandSender;
 import net.minestom.server.command.builder.Command;
 import net.minestom.server.command.builder.arguments.Argument;
-import net.minestom.server.command.builder.arguments.ArgumentLiteral;
-import net.minestom.server.command.builder.arguments.ArgumentType;
-import net.minestom.server.command.builder.arguments.ArgumentWord;
 import net.minestom.server.entity.Player;
 import net.minestom.server.network.NetworkBuffer;
 import org.jetbrains.annotations.NotNull;
@@ -57,7 +54,8 @@ import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 /**
- * 游戏内 /l 登录指令：耗时操作（缓存加载/密码哈希/数据库写入）在独立线程执行，避免阻塞 tick 线程
+ * 游戏内 /l 登录指令：耗时操作（缓存加载/密码哈希/数据库写入）在独立线程执行，避免阻塞 tick 线程。
+ * 双因素第二步由独立的 {@code /code}（{@link CodeCommand}）接收，冷却与执行器复用本类。
  *
  * @author Apleax
  */
@@ -67,8 +65,8 @@ import java.util.regex.Pattern;
 public class LoginCommand extends Command implements LifecycleBean {
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+@[A-Za-z0-9]+(\\.[A-Za-z0-9-]+)+$");
     private static final long ATTEMPT_COOLDOWN_MILLIS = 1_000L;
-    static final String USAGE = "用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /l code <6位动态码>";
-    static final String TWO_FACTOR_PROMPT = "密码验证成功，请输入 /l code <6位动态码>";
+    static final String USAGE = "用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /code <6位动态码>";
+    static final String TWO_FACTOR_PROMPT = "密码验证成功，请输入 /code <6位动态码>";
     static final String TWO_FACTOR_EXPIRED = "验证已过期，请重新输入邮箱和密码登录";
 
     private final TransferAddress transfer = TransferAddress.parse(Solon.cfg().get("minestom.transfer"));
@@ -122,27 +120,6 @@ public class LoginCommand extends Command implements LifecycleBean {
         setDefaultExecutor((sender, _) -> sender.sendMessage(USAGE));
 
         GreedyCredentials credentials = new GreedyCredentials("'邮箱' '密码'");
-
-        ArgumentLiteral codeLiteral = ArgumentType.Literal("code");
-        ArgumentWord codeWord = ArgumentType.Word("code");
-        addSyntax((sender, context) -> {
-            if (!(sender instanceof Player player)) return;
-            String code = context.get(codeWord);
-            long now = System.currentTimeMillis();
-            Long previous = lastAttempts.put(player.getUuid(), now);
-            if (previous != null && now - previous < ATTEMPT_COOLDOWN_MILLIS) {
-                sender.sendMessage("操作过于频繁，请稍后再试");
-                return;
-            }
-            loginExecutor.submit(() -> {
-                try {
-                    verifyTwoFactor(player, code);
-                } catch (Exception e) {
-                    log.warn("双因素验证指令处理异常，player={}: {}", player.getUuid(), e.getMessage());
-                    player.sendMessage("登录失败，请稍后再试");
-                }
-            });
-        }, codeLiteral, codeWord);
 
         addSyntax((sender, context) -> {
             String input = context.get(credentials);
@@ -293,7 +270,29 @@ public class LoginCommand extends Command implements LifecycleBean {
     }
 
     /**
-     * 游戏内第二步：只认该玩家 UUID 当前待验证状态对应的挑战，不重新收邮箱密码。
+     * 提交游戏内第二步动态码（供 {@link CodeCommand} 的 {@code /code}、{@code /c} 调用）。
+     * 与密码登录共享同一份 {@link #lastAttempts} 一秒冷却与 {@link #loginExecutor} 生命周期，
+     * 校验仍在虚拟线程执行；动态码不写日志。
+     */
+    void submitTwoFactorCode(Player player, String code) {
+        long now = System.currentTimeMillis();
+        Long previous = lastAttempts.put(player.getUuid(), now);
+        if (previous != null && now - previous < ATTEMPT_COOLDOWN_MILLIS) {
+            player.sendMessage("操作过于频繁，请稍后再试");
+            return;
+        }
+        loginExecutor.submit(() -> {
+            try {
+                verifyTwoFactor(player, code);
+            } catch (Exception e) {
+                log.warn("双因素验证指令处理异常，player={}: {}", player.getUuid(), e.getMessage());
+                player.sendMessage("登录失败，请稍后再试");
+            }
+        });
+    }
+
+    /**
+     * 游戏内第二步（{@code /code}）：只认该玩家 UUID 当前待验证状态对应的挑战，不重新收邮箱密码。
      * 动态码/令牌永不写日志或回显。
      */
     private void verifyTwoFactor(Player player, String code) {
@@ -327,7 +326,7 @@ public class LoginCommand extends Command implements LifecycleBean {
     }
 
     /**
-     * 已验证的 /l 会话统一收尾：正版首次绑定兜底 → 写进服 Cookie → 转移。密码首步被 2FA 拦下时不会走到这里。
+     * 已验证的 /l、/code 会话统一收尾：正版首次绑定兜底 → 写进服 Cookie → 转移。密码首步被 2FA 拦下时不会走到这里。
      */
     private void completeGameSession(Player player, String account, String tokenValue) {
         if (tokenValue == null || tokenValue.isBlank()) {

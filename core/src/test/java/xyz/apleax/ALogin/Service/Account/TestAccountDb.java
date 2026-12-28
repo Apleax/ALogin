@@ -88,6 +88,7 @@ final class TestAccountDb implements AutoCloseable {
                 secret_ciphertext VARBINARY(256) NOT NULL,
                 key_version INT NOT NULL,
                 last_used_step BIGINT,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 created_at BIGINT NOT NULL,
                 updated_at BIGINT NOT NULL
             )

@@ -189,6 +189,47 @@ final class DialectSql {
         execute(connection, sql);
     }
 
+    /**
+     * 模拟 v6 的 ALTER 已执行、但 data_version 尚未写成 6 的半完成状态：给旧 v5 的 account_two_factor 追加 enabled。
+     * 与 DatabaseSchemaManager.alterAccountTwoFactorAddEnabledSql 的方言语句一致，已有行取默认 1。
+     */
+    static void addEnabledColumnToAccountTwoFactor(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "ALTER TABLE `account_two_factor` ADD COLUMN `enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '是否启用 TOTP 强制验证：1=启用（密码登录必须通过 TOTP），0=停用（保留绑定凭据，密码登录不强制）' AFTER `updated_at`, ADD CONSTRAINT `ck_account_two_factor_enabled` CHECK (`enabled` IN (0, 1))";
+            case SQLSERVER -> "ALTER TABLE account_two_factor ADD enabled BIT NOT NULL CONSTRAINT df_account_two_factor_enabled DEFAULT 1 CONSTRAINT ck_account_two_factor_enabled CHECK (enabled IN (0, 1))";
+            case SQLITE -> "ALTER TABLE account_two_factor ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))";
+        };
+        execute(connection, sql);
+    }
+
+    /**
+     * 守护触发器：对 account_two_factor 执行 UPDATE/DELETE 直接报错。
+     * 用于证明 v6 在 enabled 已存在（半完成/重放）时只做目录校验，不改写任何行（包括已停用的 enabled=false 行）。
+     */
+    static void createAccountTwoFactorWriteGuard(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "CREATE TRIGGER trg_it_two_factor_guard BEFORE UPDATE ON account_two_factor FOR EACH ROW "
+                    + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'account_two_factor must not be updated by v6 replay'";
+            case SQLSERVER -> "CREATE TRIGGER trg_it_two_factor_guard ON account_two_factor AFTER UPDATE, DELETE AS "
+                    + "BEGIN THROW 50003, 'account_two_factor must not be rewritten by v6 replay', 1; END";
+            case SQLITE -> "CREATE TRIGGER trg_it_two_factor_guard BEFORE UPDATE ON account_two_factor BEGIN "
+                    + "SELECT RAISE(ABORT, 'account_two_factor must not be updated by v6 replay'); END";
+        };
+        execute(connection, sql);
+    }
+
+    /**
+     * 修复用：给被测试删掉 updated_at 的 account_two_factor 补回该列（带默认 0 让已有行可加列）。
+     */
+    static void addUpdatedAtToAccountTwoFactor(Connection connection, DatabaseDialect dialect) throws SQLException {
+        String sql = switch (dialect) {
+            case MYSQL -> "ALTER TABLE account_two_factor ADD COLUMN updated_at bigint NOT NULL DEFAULT 0";
+            case SQLSERVER -> "ALTER TABLE account_two_factor ADD updated_at BIGINT NOT NULL CONSTRAINT df_it_atf_updated_at DEFAULT 0";
+            case SQLITE -> "ALTER TABLE account_two_factor ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0";
+        };
+        execute(connection, sql);
+    }
+
     static void execute(Connection connection, String sql) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute(sql);

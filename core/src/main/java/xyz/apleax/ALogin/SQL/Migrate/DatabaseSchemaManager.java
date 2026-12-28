@@ -28,13 +28,20 @@ public class DatabaseSchemaManager {
     /**
      * 当前程序支持的最新结构版本
      */
-    public static final int LATEST_SCHEMA_VERSION = 5;
+    public static final int LATEST_SCHEMA_VERSION = 6;
     /**
      * MySQL / SQL Server 的迁移互斥锁名
      */
     public static final String MIGRATION_LOCK_NAME = "alogin_schema_migration";
     private static final int DEFAULT_LOCK_TIMEOUT_SECONDS = 30;
     private static final List<String> ACCOUNT_TWO_FACTOR_COLUMNS = List.of(
+            "account", "credential_id", "secret_ciphertext", "key_version", "last_used_step", "created_at", "updated_at",
+            "enabled");
+    /**
+     * v5 时代的 account_two_factor 列集合（无 enabled）。v4 半应用库可能已由旧版 DDL 建出这种表，
+     * 允许它通过 v5 校验，再由 v6 统一补 enabled 列并重新严格校验。
+     */
+    private static final List<String> ACCOUNT_TWO_FACTOR_V5_COLUMNS = List.of(
             "account", "credential_id", "secret_ciphertext", "key_version", "last_used_step", "created_at", "updated_at");
     private static final List<String> TWO_FACTOR_ENROLLMENT_COLUMNS = List.of(
             "account", "credential_id", "secret_ciphertext", "key_version", "expires_at", "created_at");
@@ -227,6 +234,7 @@ public class DatabaseSchemaManager {
                 case 3 -> migrateV3(connection);
                 case 4 -> migrateV4(connection);
                 case 5 -> migrateV5(connection);
+                case 6 -> migrateV6(connection);
                 default -> throw new IllegalStateException("未定义的数据库结构迁移版本: " + version);
             }
         } catch (Exception e) {
@@ -294,10 +302,57 @@ public class DatabaseSchemaManager {
      * v5：TOTP 双因素认证表（account_two_factor、two_factor_enrollment）。
      * 表不存在才按内置最新 DDL 建表；同名表已存在时逐项校验列集合、主键和外键，
      * 任何与最新结构不一致的半应用状态都拒绝并保持版本不升，不能把“表已存在”当作已完成。
+     * account_two_factor 额外接受 v5 时代不含 enabled 的旧列集合（升级流程随后必会执行 v6），
+     * 其余偏差照旧拒绝。
      */
     private void migrateV5(Connection connection) throws SQLException {
-        ensureTwoFactorTable(connection, "account_two_factor", ACCOUNT_TWO_FACTOR_COLUMNS, createAccountTwoFactorSql());
+        ensureAccountTwoFactorTable(connection);
         ensureTwoFactorTable(connection, "two_factor_enrollment", TWO_FACTOR_ENROLLMENT_COLUMNS, createTwoFactorEnrollmentSql());
+    }
+
+    private void ensureAccountTwoFactorTable(Connection connection) throws SQLException {
+        if (!tableExists(connection, "account_two_factor")) {
+            executeCreateScript(connection, createAccountTwoFactorSql());
+        }
+        List<String> actualColumns = tableColumns(connection, "account_two_factor");
+        if (!sameColumnSet(actualColumns, ACCOUNT_TWO_FACTOR_COLUMNS)
+                && !sameColumnSet(actualColumns, ACCOUNT_TWO_FACTOR_V5_COLUMNS)) {
+            verifyColumnsExactly(connection, "account_two_factor", ACCOUNT_TWO_FACTOR_COLUMNS);
+        }
+        verifyPrimaryKey(connection, "account_two_factor", List.of("account"));
+        verifyForeignKey(connection, "account_two_factor", List.of("account"), "account", List.of("account"));
+    }
+
+    /**
+     * v6：account_two_factor 增加 enabled 启停列（保留绑定凭据，关闭验证不再删除行）。
+     * <ul>
+     *     <li>表不存在：直接拒绝（经 bootstrap 启动时 initializeTables 已按最新结构补建缺失表；直接 migrate 则不会静默跳过）；</li>
+     *     <li>旧 v5 列集合（无 enabled）：先校验主键/外键，再用单条 ALTER 追加 NOT NULL DEFAULT 1/TRUE 的 enabled，
+     *         已有行由默认值回填为启用，不逐行 UPDATE 改写；</li>
+     *     <li>已含 enabled 的最新列集合（如上次已加列但版本号未写入）：只做严格校验，不改写任何行，
+     *         保留已有的 enabled=false；</li>
+     *     <li>其它列集合/主键/外键异常：在 ALTER 之前拒绝，版本保持 5，修复后可重试。</li>
+     * </ul>
+     */
+    private void migrateV6(Connection connection) throws SQLException {
+        if (!tableExists(connection, "account_two_factor")) {
+            throw new IllegalStateException("缺少 account_two_factor 表，无法升级到 v6");
+        }
+        boolean legacyV5Columns = sameColumnSet(tableColumns(connection, "account_two_factor"), ACCOUNT_TWO_FACTOR_V5_COLUMNS);
+        if (!legacyV5Columns) {
+            verifyColumnsExactly(connection, "account_two_factor", ACCOUNT_TWO_FACTOR_COLUMNS);
+            verifyPrimaryKey(connection, "account_two_factor", List.of("account"));
+            verifyForeignKey(connection, "account_two_factor", List.of("account"), "account", List.of("account"));
+            return;
+        }
+        // 先校验主键/外键再 ALTER：结构或约束不合法时不对旧表做任何改动
+        verifyPrimaryKey(connection, "account_two_factor", List.of("account"));
+        verifyForeignKey(connection, "account_two_factor", List.of("account"), "account", List.of("account"));
+        execute(connection, alterAccountTwoFactorAddEnabledSql());
+        if (!columnExists(connection, "account_two_factor", "enabled")) {
+            throw new IllegalStateException("account_two_factor.enabled 列添加后仍未检测到");
+        }
+        verifyColumnsExactly(connection, "account_two_factor", ACCOUNT_TWO_FACTOR_COLUMNS);
     }
 
     private void ensureTwoFactorTable(Connection connection, String table, List<String> expectedColumns, String createSql)
@@ -500,7 +555,11 @@ public class DatabaseSchemaManager {
             if (!detail.isEmpty()) detail.append("；");
             detail.append("存在多余列 ").append(unexpected);
         }
-        throw new IllegalStateException("数据表 " + table + " 列集合与 v5 最新结构不一致：" + detail);
+        throw new IllegalStateException("数据表 " + table + " 列集合与最新结构不一致：" + detail);
+    }
+
+    private static boolean sameColumnSet(List<String> actualColumns, List<String> expectedColumns) {
+        return actualColumns.size() == expectedColumns.size() && actualColumns.containsAll(expectedColumns);
     }
 
     private void verifyPrimaryKey(Connection connection, String table, List<String> expectedColumns) throws SQLException {
@@ -517,7 +576,7 @@ public class DatabaseSchemaManager {
             case SQLITE -> queryStrings(connection, "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", table);
         };
         if (!actualColumns.equals(expectedColumns)) {
-            throw new IllegalStateException("数据表 " + table + " 主键与 v5 最新结构不一致：期望 " + expectedColumns
+            throw new IllegalStateException("数据表 " + table + " 主键与最新结构不一致：期望 " + expectedColumns
                     + "，实际 " + actualColumns);
         }
     }
@@ -775,6 +834,7 @@ public class DatabaseSchemaManager {
             case 3 -> "账号登录态表";
             case 4 -> "皮肤属性列";
             case 5 -> "双因素认证表";
+            case 6 -> "双因素启停列";
             default -> "未知步骤";
         };
     }
@@ -984,8 +1044,10 @@ public class DatabaseSchemaManager {
                         `last_used_step`    bigint                  DEFAULT NULL COMMENT '已成功使用的最大 TOTP 时间步，用于防重放；NULL=从未使用',
                         `created_at`        bigint         NOT NULL COMMENT '创建时间（epoch 毫秒）',
                         `updated_at`        bigint         NOT NULL COMMENT '更新时间（epoch 毫秒）',
+                        `enabled`           tinyint(1)     NOT NULL DEFAULT 1 COMMENT '是否启用 TOTP 强制验证：1=启用（密码登录必须通过 TOTP），0=停用（保留绑定凭据，密码登录不强制）',
                         PRIMARY KEY (`account`),
                         CONSTRAINT `ck_account_two_factor_key_version` CHECK (`key_version` > 0),
+                        CONSTRAINT `ck_account_two_factor_enabled` CHECK (`enabled` IN (0, 1)),
                         CONSTRAINT `fk_account_two_factor_account` FOREIGN KEY (`account`) REFERENCES `account` (`account`)
                             ON DELETE CASCADE ON UPDATE CASCADE
                     ) ENGINE = InnoDB
@@ -1002,6 +1064,7 @@ public class DatabaseSchemaManager {
                         last_used_step    BIGINT         NULL,
                         created_at        BIGINT         NOT NULL,
                         updated_at        BIGINT         NOT NULL,
+                        enabled           BIT            NOT NULL CONSTRAINT df_account_two_factor_enabled DEFAULT 1 CONSTRAINT ck_account_two_factor_enabled CHECK (enabled IN (0, 1)),
                         CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
                         CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
                         CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
@@ -1018,12 +1081,25 @@ public class DatabaseSchemaManager {
                         last_used_step    INTEGER NULL,
                         created_at        INTEGER NOT NULL,
                         updated_at        INTEGER NOT NULL,
+                        enabled           INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
                         CONSTRAINT pk_account_two_factor PRIMARY KEY (account),
                         CONSTRAINT ck_account_two_factor_key_version CHECK (key_version > 0),
                         CONSTRAINT fk_account_two_factor_account FOREIGN KEY (account) REFERENCES account (account)
                             ON DELETE CASCADE ON UPDATE CASCADE
                     )
                     """;
+        };
+    }
+
+    /**
+     * v6：给旧 v5 结构的 account_two_factor 追加 enabled。单条 ALTER 内同时加列与启停 CHECK（MySQL/SQL Server），
+     * 列追加在 updated_at 之后，使迁移后的列顺序/默认值/约束与最新建表 SQL 完全一致；已有行由默认值取 1/TRUE。
+     */
+    private String alterAccountTwoFactorAddEnabledSql() {
+        return switch (dialect) {
+            case MYSQL -> "ALTER TABLE `account_two_factor` ADD COLUMN `enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '是否启用 TOTP 强制验证：1=启用（密码登录必须通过 TOTP），0=停用（保留绑定凭据，密码登录不强制）' AFTER `updated_at`, ADD CONSTRAINT `ck_account_two_factor_enabled` CHECK (`enabled` IN (0, 1))";
+            case SQLSERVER -> "ALTER TABLE account_two_factor ADD enabled BIT NOT NULL CONSTRAINT df_account_two_factor_enabled DEFAULT 1 CONSTRAINT ck_account_two_factor_enabled CHECK (enabled IN (0, 1))";
+            case SQLITE -> "ALTER TABLE account_two_factor ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))";
         };
     }
 

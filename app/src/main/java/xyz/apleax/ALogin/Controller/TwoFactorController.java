@@ -20,10 +20,11 @@ import xyz.apleax.ALogin.VO.TwoFactorCodeVO;
 import xyz.apleax.ALogin.VO.TwoFactorLoginVerifyVO;
 import xyz.apleax.ALogin.VO.TwoFactorSetupResponseVO;
 import xyz.apleax.ALogin.VO.TwoFactorSetupVO;
+import xyz.apleax.ALogin.VO.TwoFactorToggleVO;
 import xyz.apleax.ALogin.VO.UserConfigVO;
 
 /**
- * 双因素验证：绑定/换绑/关闭走网页会话（/api/web/** 设备白名单由 Sa-Token 拦截器统一校验），
+ * 双因素验证：首次绑定、暂停/恢复、解绑走网页会话（/api/web/** 设备白名单由 Sa-Token 拦截器统一校验），
  * 登录第二步只认密码阶段签发的短期挑战，不要求已有会话，也不把挑战当 AToken。
  *
  * @author Apleax
@@ -41,7 +42,7 @@ public class TwoFactorController {
     }
 
     @Mapping(path = "/TwoFactor/Setup", method = MethodType.POST,
-            name = "发起双因素绑定", description = "校验当前密码（换绑还需当前动态码）后返回一次性 otpauth URI 与手输密钥")
+            name = "发起双因素绑定", description = "仅未绑定账号可调用；校验当前密码后返回一次性 otpauth URI 与手输密钥")
     public Result<TwoFactorSetupResponseVO> setup(TwoFactorSetupVO request, Context ctx) {
         noStore(ctx);
         String account = StpUtil.getLoginIdAsString();
@@ -49,7 +50,7 @@ public class TwoFactorController {
     }
 
     @Mapping(path = "/TwoFactor/Confirm", method = MethodType.POST,
-            name = "确认双因素绑定", description = "校验待确认密钥生成的动态码，成功后才开启或换绑生效凭据")
+            name = "确认双因素绑定", description = "校验待确认密钥生成的动态码，成功后才开启；已绑定账号拒绝覆盖")
     public Result<UserConfigVO> confirm(TwoFactorCodeVO request, Context ctx) {
         noStore(ctx);
         String account = StpUtil.getLoginIdAsString();
@@ -57,12 +58,22 @@ public class TwoFactorController {
         return ApiResults.ok(userService.getUserConfig());
     }
 
-    @Mapping(path = "/TwoFactor/Disable", method = MethodType.POST,
-            name = "关闭双因素验证", description = "校验当前生效动态码后关闭，并撤销当前浏览器以外的会话")
-    public Result<UserConfigVO> disable(TwoFactorCodeVO request, Context ctx) {
+    @Mapping(path = "/TwoFactor/Toggle", method = MethodType.POST,
+            name = "暂停或恢复双因素验证", description = "enabled=false 暂停校验但保留绑定；enabled=true 用原验证器恢复启用；两者均须校验当前动态码")
+    public Result<UserConfigVO> toggle(TwoFactorToggleVO request, Context ctx) {
         noStore(ctx);
         String account = StpUtil.getLoginIdAsString();
-        twoFactorService.disable(account, request == null ? null : request.getCode());
+        twoFactorService.toggle(account, request == null ? null : request.getEnabled(),
+                request == null ? null : request.getCode());
+        return ApiResults.ok(userService.getUserConfig());
+    }
+
+    @Mapping(path = "/TwoFactor/Unbind", method = MethodType.POST,
+            name = "解绑双因素验证", description = "校验当前生效动态码后永久移除绑定凭据；暂停或启用状态均可解绑")
+    public Result<UserConfigVO> unbind(TwoFactorCodeVO request, Context ctx) {
+        noStore(ctx);
+        String account = StpUtil.getLoginIdAsString();
+        twoFactorService.unbind(account, request == null ? null : request.getCode());
         return ApiResults.ok(userService.getUserConfig());
     }
 

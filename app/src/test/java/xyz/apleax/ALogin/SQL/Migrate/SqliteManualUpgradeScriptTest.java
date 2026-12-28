@@ -30,7 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 手工迁移脚本 SQLite 版的真实执行测试：从 1.8.0 基线临时库执行 {@code SQL/migration/sqlite/manual-upgrade.sql}，
- * 校验升级到 v5 后与自动 bootstrap 新库结构一致、旧列保留、回填正确、二次执行按 README 所述在 ALTER 处失败并回滚、库保持原状。
+ * 校验升级到 v6 后与自动 bootstrap 新库结构一致、旧列保留、回填正确、account_two_factor 含 enabled 启停列、
+ * 二次执行按 README 所述在 ALTER 处失败并回滚、库保持原状；另验证已升到 v5 的 SQLite 库按 README v6 片段补列。
  */
 class SqliteManualUpgradeScriptTest {
     private static final List<String> BASELINE_TABLES = List.of("account", "login_throttle", "skin", "skin_library", "user_config");
@@ -54,7 +55,7 @@ class SqliteManualUpgradeScriptTest {
     Path tempDir;
 
     @Test
-    void manualUpgradeScriptFromBaselineReachesV5AndSecondRunRollsBack() throws Exception {
+    void manualUpgradeScriptFromBaselineReachesV6AndSecondRunRollsBack() throws Exception {
         String url = "jdbc:sqlite:" + tempDir.resolve("manual-upgrade.db").toAbsolutePath();
         String freshUrl = "jdbc:sqlite:" + tempDir.resolve("fresh-bootstrap.db").toAbsolutePath();
         LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
@@ -78,7 +79,7 @@ class SqliteManualUpgradeScriptTest {
         SchemaInspector.NormalizedSchema manualSchema;
         Map<String, List<String>> manualDetails;
         try (Connection c = DriverManager.getConnection(url); Connection fresh = DriverManager.getConnection(freshUrl)) {
-            assertEquals(5, queryInt(c, "SELECT version FROM data_version WHERE id = 1"), "手工脚本应把版本置为 5");
+            assertEquals(6, queryInt(c, "SELECT version FROM data_version WHERE id = 1"), "手工脚本应把版本置为 6");
             assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM data_version"));
             SchemaInspector.SchemaSnapshot manual = SchemaInspector.capture(c, DatabaseDialect.SQLITE);
             assertEquals(new TreeSet<>(LATEST_TABLES), new TreeSet<>(manual.columnsByTable().keySet()), "手工脚本应建出全部 11 张表");
@@ -88,8 +89,15 @@ class SqliteManualUpgradeScriptTest {
             assertEquals(freshSnap.normalized(DatabaseDialect.SQLITE), manualSchema, "手工脚本升级后的表/列/索引/外键必须与自动 bootstrap 新库一致");
             assertEquals(SchemaInspector.columnDetails(fresh, DatabaseDialect.SQLITE), manualDetails, "列级元数据必须与自动 bootstrap 新库一致");
             assertTrue(manual.columnsByTable().get("account").containsAll(List.of("last_login_ip", "properties", "avatar")),
-                    "v5 不再删旧列：account.last_login_ip / properties / avatar 必须保留");
+                    "迁移不删旧列：account.last_login_ip / properties / avatar 必须保留");
             assertTrue(manual.columnsByTable().get("skin").contains("properties"), "skin.properties 应已添加");
+            assertTrue(manual.columnsByTable().get("account_two_factor").contains("enabled"),
+                    "v6：account_two_factor 必须有 enabled 列");
+            assertFalse(manual.columnsByTable().get("two_factor_enrollment").contains("enabled"),
+                    "v6：two_factor_enrollment 不应有 enabled 列");
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM pragma_table_info('account_two_factor') "
+                            + "WHERE name = 'enabled' AND \"notnull\" = 1 AND dflt_value = '1'"),
+                    "account_two_factor.enabled 必须是 NOT NULL DEFAULT 1");
             for (String table : List.of("account_two_factor", "two_factor_enrollment")) {
                 assertTrue(manual.indexes().stream().anyMatch(ix -> ix.table().equals(table) && ix.primary()
                         && ix.columns().equals(List.of("account"))), "缺少主键: " + table);
@@ -124,13 +132,13 @@ class SqliteManualUpgradeScriptTest {
             assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM skin s JOIN account a ON a.mc_uuid = s.mc_uuid "
                     + "WHERE s.properties IS NULL AND a.properties IS NOT NULL"));
             assertEquals(profile.total(), queryInt(c, "SELECT COUNT(*) FROM account"), "account 行数不得变化");
-            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "v5 新表应为空表");
+            assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM account_two_factor"), "v6 新表应为空表");
             assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM two_factor_enrollment"), "v5 新表应为空表");
             assertEquals("ok", queryString(c, "PRAGMA integrity_check"), "完整性检查");
             assertEquals(0, queryInt(c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), "外键检查应无违规行");
         }
 
-        // 第二次执行整份脚本：SQLite 无 ADD COLUMN IF NOT EXISTS，按 README 所述在 ALTER TABLE skin 处失败；回滚后库保持 v5 原状
+        // 第二次执行整份脚本：SQLite 无 ADD COLUMN IF NOT EXISTS，按 README 所述在 ALTER TABLE skin 处失败；回滚后库保持 v6 原状
         Map<String, List<String>> rowsBefore = snapshotAll(url);
         SQLException failure;
         try (Connection c = DriverManager.getConnection(url)) {
@@ -145,11 +153,89 @@ class SqliteManualUpgradeScriptTest {
         }
         assertTrue(failure.getMessage().toLowerCase(Locale.ROOT).contains("duplicate column name"), "实际: " + failure.getMessage());
         try (Connection c = DriverManager.getConnection(url)) {
-            assertEquals(5, queryInt(c, "SELECT version FROM data_version WHERE id = 1"), "回滚后版本仍为 5");
+            assertEquals(6, queryInt(c, "SELECT version FROM data_version WHERE id = 1"), "回滚后版本仍为 6");
             assertEquals(manualSchema, SchemaInspector.capture(c, DatabaseDialect.SQLITE).normalized(DatabaseDialect.SQLITE), "回滚后结构不变");
             assertEquals(manualDetails, SchemaInspector.columnDetails(c, DatabaseDialect.SQLITE), "回滚后列级元数据不变");
         }
         assertEquals(rowsBefore, snapshotAll(url), "回滚后全部 11 张表数据不得变化");
+    }
+
+    /**
+     * 已用上一版脚本升到 v5 的 SQLite 库（旧 7 列 account_two_factor，无 enabled）按 README 第 8 节 v6 片段升级：
+     * ALTER 追加 enabled 后既有绑定行保留且 enabled=true/1，结构与自动 bootstrap 新库（列级元数据）一致，版本到 6。
+     */
+    @Test
+    void v5DatabaseUpgradesToV6WithDocumentedEnabledAlterSnippet() throws Exception {
+        String url = "jdbc:sqlite:" + tempDir.resolve("v5-to-v6.db").toAbsolutePath();
+        String freshUrl = "jdbc:sqlite:" + tempDir.resolve("fresh-v6.db").toAbsolutePath();
+        LegacyFixtures.Profile profile = LegacyFixtures.Profile.compact();
+        byte[] ciphertext = {0x00, 0x01, 0x7f, (byte) 0x80, (byte) 0xff, 0x5a};
+        try (Connection c = DriverManager.getConnection(url)) {
+            for (String table : BASELINE_TABLES) executeScript(c, readResource("schema/sqlite/" + table + ".sql"));
+            LegacyFixtures.seedLegacy(c, DatabaseDialect.SQLITE, profile);
+            executeScript(c, readResource("SQL/sqlite/data_version.sql"));
+            execute(c, "INSERT INTO data_version (id, version) VALUES (1, 5)");
+            for (String table : List.of("player_playtime", "playtime_session", "account_login_state", "two_factor_enrollment")) {
+                executeScript(c, readResource("SQL/sqlite/" + table + ".sql"));
+            }
+            execute(c, "ALTER TABLE skin ADD COLUMN properties TEXT NULL");
+            // 真实 v5 结构：7 列、无 enabled
+            executeScript(c, readResource("schema-v5/sqlite/account_two_factor.sql"));
+            try (PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO account_two_factor (account, credential_id, secret_ciphertext, key_version, last_used_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+                ps.setString(1, LegacyFixtures.accountName(0));
+                ps.setString(2, "11111111-2222-3333-4444-555555555555");
+                ps.setBytes(3, ciphertext);
+                ps.setInt(4, 2);
+                ps.setLong(5, 3_000_000_001L);
+                ps.setLong(6, 1_765_000_000_001L);
+                ps.setLong(7, 1_765_000_000_002L);
+                assertEquals(1, ps.executeUpdate());
+            }
+            assertFalse(SchemaInspector.capture(c, DatabaseDialect.SQLITE).columnsByTable().get("account_two_factor").contains("enabled"));
+        }
+
+        // README 第 8 节 v6 片段（语义等同自动迁移 migrateV6 的 SQLite ALTER）
+        try (Connection c = DriverManager.getConnection(url)) {
+            execute(c, "BEGIN IMMEDIATE");
+            execute(c, "ALTER TABLE account_two_factor ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))");
+            execute(c, "UPDATE data_version SET version = 6 WHERE id = 1");
+            execute(c, "COMMIT");
+        }
+
+        new DatabaseSchemaManager("sqlite").bootstrap(new SimpleDataSource(freshUrl, null, null));
+        try (Connection c = DriverManager.getConnection(url); Connection fresh = DriverManager.getConnection(freshUrl)) {
+            assertEquals(6, queryInt(c, "SELECT version FROM data_version WHERE id = 1"));
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor WHERE account = ? AND enabled = 1 AND key_version = 2",
+                    LegacyFixtures.accountName(0)), "既有绑定应保留且 enabled=true/1");
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT credential_id, secret_ciphertext, last_used_step, created_at, updated_at FROM account_two_factor WHERE account = ?")) {
+                ps.setString(1, LegacyFixtures.accountName(0));
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("11111111-2222-3333-4444-555555555555", rs.getString(1));
+                    assertEquals(HexFormat.of().formatHex(ciphertext), HexFormat.of().formatHex(rs.getBytes(2)));
+                    assertEquals(3_000_000_001L, rs.getLong(3));
+                    assertEquals(1_765_000_000_001L, rs.getLong(4));
+                    assertEquals(1_765_000_000_002L, rs.getLong(5));
+                    assertFalse(rs.next());
+                }
+            }
+            // 自动 bootstrap 幂等：版本已是 6，结构与元数据不变
+            SchemaInspector.NormalizedSchema before = SchemaInspector.capture(c, DatabaseDialect.SQLITE).normalized(DatabaseDialect.SQLITE);
+            Map<String, List<String>> detailsBefore = SchemaInspector.columnDetails(c, DatabaseDialect.SQLITE);
+            new DatabaseSchemaManager("sqlite").bootstrap(new SimpleDataSource(url, null, null));
+            assertEquals(before, SchemaInspector.capture(c, DatabaseDialect.SQLITE).normalized(DatabaseDialect.SQLITE));
+            assertEquals(detailsBefore, SchemaInspector.columnDetails(c, DatabaseDialect.SQLITE));
+            assertEquals(1, queryInt(c, "SELECT COUNT(*) FROM account_two_factor WHERE account = ? AND enabled = 1", LegacyFixtures.accountName(0)));
+
+            SchemaInspector.SchemaSnapshot manual = SchemaInspector.capture(c, DatabaseDialect.SQLITE);
+            SchemaInspector.SchemaSnapshot freshSnap = SchemaInspector.capture(fresh, DatabaseDialect.SQLITE);
+            assertEquals(freshSnap.normalized(DatabaseDialect.SQLITE), manual.normalized(DatabaseDialect.SQLITE),
+                    "v5→v6 片段后的结构与自动 bootstrap 新库一致");
+            assertEquals(SchemaInspector.columnDetails(fresh, DatabaseDialect.SQLITE), SchemaInspector.columnDetails(c, DatabaseDialect.SQLITE),
+                    "v5→v6 片段后的列级元数据与自动 bootstrap 新库一致");
+        }
     }
 
     private static Map<String, List<String>> snapshotAll(String url) throws SQLException {
@@ -192,6 +278,16 @@ class SqliteManualUpgradeScriptTest {
         try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             assertTrue(rs.next(), "查询无结果: " + sql);
             return rs.getInt(1);
+        }
+    }
+
+    private static int queryInt(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) ps.setObject(i + 1, params[i]);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next(), "查询无结果: " + sql);
+                return rs.getInt(1);
+            }
         }
     }
 

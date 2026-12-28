@@ -130,8 +130,8 @@ class GameLoginFailureMessageTest {
 
     @Test
     void twoFactorGameInstructionsMatchApprovedCopy() {
-        assertEquals("用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /l code <6位动态码>", LoginCommand.USAGE);
-        assertEquals("密码验证成功，请输入 /l code <6位动态码>", LoginCommand.TWO_FACTOR_PROMPT);
+        assertEquals("用法: /l <邮箱> <密码>；开启双因素认证后还需输入 /code <6位动态码>", LoginCommand.USAGE);
+        assertEquals("密码验证成功，请输入 /code <6位动态码>", LoginCommand.TWO_FACTOR_PROMPT);
         assertEquals("验证已过期，请重新输入邮箱和密码登录", LoginCommand.TWO_FACTOR_EXPIRED);
     }
 }

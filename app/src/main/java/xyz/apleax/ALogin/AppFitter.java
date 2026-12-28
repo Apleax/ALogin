@@ -34,10 +34,10 @@ public class AppFitter implements Filter {
                 return;
             }
             if (e instanceof StackOverflowError || ErrorUtils.findCause(e, StackOverflowError.class) != null) {
-                // 止血/防御纵深（非根因修复）：根因是 smart-http-common 2.5.22 的 PostInputStream.read
-                // 在客户端截断 body/半关时无进展仍递归调用自身（R-07/B1-1），已在本地补丁
-                // 2.5.22-alogin.1 中修复（见 libs/smart-http-common-patch/）。此处只在补丁缺失/旁路等
-                // 情况下兜底：固定 400 + 400002 信封，不回显任何内部信息；SOE 堆栈可能上千帧，
+                // 止血/防御纵深（非根因修复）：历史原因是 smart-http-common 2.5.22 的 PostInputStream.read
+                // 在客户端截断 body/半关时无进展仍递归调用自身（R-07/B1-1），当时以本地补丁
+                // 2.5.22-alogin.1 修复；现已迁移到上游 org.noear:solon-server-feathttp，本地补丁不再随仓库分发。
+                // 此处继续保留兜底：固定 400 + 400002 信封，不回显任何内部信息；SOE 堆栈可能上千帧，
                 // 只记一行 WARN，绝不打印完整堆栈。
                 log.warn("请求处理栈溢出（StackOverflowError，已按 400/400002 拒绝，不打印堆栈；非根因修复）：{} {}",
                         ctx.method(), ctx.path());

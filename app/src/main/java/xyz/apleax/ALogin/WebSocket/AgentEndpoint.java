@@ -37,8 +37,8 @@ public class AgentEndpoint extends SimpleWebSocketListener {
      */
     private static final long DUPLICATE_CLOSE_SECONDS = 5L;
     /**
-     * UNV-06：文本帧大小上限（字符数）。smart-http 无帧大小配置项（solon-server-smarthttp 4.1.1
-     * 的配置元数据仅有 http 级属性），故在应用层拦截：超限/空帧直接关闭连接。
+     * UNV-06：文本帧大小上限（字符数）。feathttp 下同样需要应用层拦截（历史原因：
+     * 原 solon-server-smarthttp 4.1.1 无帧大小配置项），超限/空帧直接关闭连接。
      * 包内可见（供 AgentEndpointTest 引用真实常量，避免测试与实现限值漂移）。
      */
     static final int MAX_FRAME_CHARS = 65536;

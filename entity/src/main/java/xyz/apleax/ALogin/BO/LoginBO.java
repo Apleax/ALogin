@@ -30,6 +30,10 @@ public class LoginBO {
      * 基岩表单密码登录的 {@link #account_type} 是 EMAIL/ACCOUNT（不是 BEDROCK_XUID），因此跳过
      * {@code last_login_ip} 更新只能依据本标记，不能按设备键或登录方式推断：扩展代发时 {@link #real_ip}
      * 是扩展所在机器而不是玩家，写入会污染玩家数据。
+     * <p>
+     * 产品决定：受信任的 Geyser 表单密码登录（本标记为 true 且设备为 GAME）豁免 TOTP 第二步，避免
+     * 基岩版切到验证器时重载/断线；普通网页与 Java 游戏登录仍强制 2FA。该字段不是 VO 绑定字段，
+     * 只能在共享密钥校验通过后由服务端置位，不能接受客户端自报。
      */
     private boolean internalProxy;
 }

@@ -17,6 +17,7 @@ import org.noear.solon.data.tran.TranUtils;
 import xyz.apleax.ALogin.Config.TwoFactorKeyProperties;
 import xyz.apleax.ALogin.Enum.AccountType;
 import xyz.apleax.ALogin.Enum.LoginDevice;
+import xyz.apleax.ALogin.Enum.TwoFactorStatus;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.AccountPO;
@@ -45,7 +46,7 @@ import java.util.OptionalLong;
 import java.util.UUID;
 
 /**
- * 双因素验证的业务编排：绑定/换绑/关闭、密码登录挑战签发与第二步校验、防重放和会话撤销。
+ * 双因素验证的业务编排：首次绑定/解绑、启用/暂停、密码登录挑战签发与第二步校验、防重放和会话撤销。
  *
  * <p>并发边界：账号级状态变更与“检查 2FA → 签发登录会话”共用 {@link AccountLockGuard}，
  * TOTP 时间步用数据库条件更新持久化；挑战、失败计数沿用当前单实例内存模型。
@@ -211,14 +212,24 @@ public class TwoFactorService {
     }
 
     /**
-     * 是否已生效（只读数据库，无长期缓存；关闭后下一次请求立刻看到）。
+     * 当前双因素生命周期状态（只读数据库，无长期缓存；任何变更后下一次请求立刻看到）。
      */
-    public boolean isEnabled(String account) {
-        return account != null && activeRepo.getById(account) != null;
+    public TwoFactorStatus status(String account) {
+        if (account == null) return TwoFactorStatus.DISABLED;
+        AccountTwoFactorPO active = activeRepo.getById(account);
+        if (active == null) return TwoFactorStatus.DISABLED;
+        return Boolean.FALSE.equals(active.getEnabled()) ? TwoFactorStatus.PAUSED : TwoFactorStatus.ENABLED;
     }
 
     /**
-     * 发起绑定或换绑。当前密码校验在锁外完成（含 Argon2），必须与登录共享账号/IP失败限流；
+     * 是否正在强制登录双因素校验；已绑定但暂停返回 false。
+     */
+    public boolean isEnabled(String account) {
+        return status(account) == TwoFactorStatus.ENABLED;
+    }
+
+    /**
+     * 发起首次绑定。当前密码校验在锁外完成（含 Argon2），必须与登录共享账号/IP失败限流；
      * 不得把慢哈希包进账号锁或长事务。
      */
     public TwoFactorSetupResponseVO beginSetup(String account, TwoFactorSetupVO request, String realIp) {
@@ -240,11 +251,7 @@ public class TwoFactorService {
 
         return accountLock.withLock(account, () -> {
             AccountTwoFactorPO active = activeRepo.getById(account);
-            if (active != null) {
-                String currentCode = request.getCurrentCode();
-                if (currentCode == null || currentCode.isBlank()) throw invalid();
-                verifyActiveAndAdvance(account, active, currentCode, true);
-            }
+            if (active != null) throw ApiException.of(ErrorCode.TWO_FACTOR_ALREADY_BOUND);
 
             String secret = totp.newSecret();
             String credentialId = UUID.randomUUID().toString();
@@ -267,14 +274,13 @@ public class TwoFactorService {
                 log.error("保存双因素待确认凭据失败，account={}", account, e);
                 throw ApiException.of(ErrorCode.UPDATE_FAILED);
             }
-            log.info("已生成双因素待确认凭据，account={}，replacing={}，expiresAt={}",
-                    account, active != null, expiresAt);
+            log.info("已生成双因素待确认凭据，account={}，expiresAt={}", account, expiresAt);
             return new TwoFactorSetupResponseVO(secret, otpauthUri, expiresAt);
         });
     }
 
     /**
-     * 用待确认密钥校验动态码，成功后才首次开启或原子替换旧凭据。
+     * 用待确认密钥校验动态码，成功后才首次开启。已有绑定（启用或暂停）拒绝覆盖，换绑须先解绑。
      */
     public void confirm(String account, String code) {
         accountLock.runLocked(account, () -> {
@@ -282,17 +288,17 @@ public class TwoFactorService {
             // 锁 → 事务(提交/回滚) → 释放锁：其它密码登录不可能在提交前读到“尚未开启”。
             inTransaction(() -> outcome[0] = confirmInTransaction(account, code));
             switch (outcome[0]) {
-                case APPLIED_FIRST, APPLIED_REBIND -> {
+                case APPLIED_FIRST -> {
                     // 仅提交成功后做内存计数/挑战/会话撤销；事务回滚不会留下这些副作用。
                     afterSecurityChange(account);
-                    log.info("双因素验证已{}，account={}",
-                            outcome[0] == MutationOutcome.APPLIED_FIRST ? "开启" : "换绑", account);
+                    log.info("双因素验证已开启，account={}", account);
                 }
                 case INVALID -> {
                     retryIfLocked(account);
                     throw invalid();
                 }
                 case EXPIRED, NOT_FOUND -> throw invalid();
+                case ALREADY_BOUND -> throw ApiException.of(ErrorCode.TWO_FACTOR_ALREADY_BOUND);
                 default -> throw new IllegalStateException("未知双因素确认结果");
             }
         });
@@ -305,6 +311,12 @@ public class TwoFactorService {
         long now = clock.millis();
         TwoFactorEnrollmentPO pending = pendingRepo.getById(account);
         if (pending == null) return MutationOutcome.NOT_FOUND;
+        // 已绑定优先于待确认行的过期状态：遗留/异常 pending 都必须清理并明确返回不可重复绑定，
+        // 不能因它恰好过期而把“已绑定”误报成“动态码过期”。
+        if (activeRepo.getById(account) != null) {
+            pendingRepo.removeById(account);
+            return MutationOutcome.ALREADY_BOUND;
+        }
         if (pending.getExpiresAt() == null || pending.getExpiresAt() <= now) {
             pendingRepo.removeById(account);
             return MutationOutcome.EXPIRED;
@@ -320,13 +332,12 @@ public class TwoFactorService {
 
         TwoFactorKeyService.EncryptedSecret activeSealed =
                 keys.encrypt(account, pending.getCredentialId(), PURPOSE_ACTIVE, secret);
-        AccountTwoFactorPO active = activeRepo.getById(account);
-        boolean first = active == null;
-        if (first) active = new AccountTwoFactorPO();
+        AccountTwoFactorPO active = new AccountTwoFactorPO();
         active.setAccount(account);
         active.setCredentialId(pending.getCredentialId());
         active.setSecretCiphertext(activeSealed.ciphertext());
         active.setKeyVersion(activeSealed.keyVersion());
+        active.setEnabled(true);
         active.setLastUsedStep(matched.getAsLong());
         active.setCreatedAt(now);
         active.setUpdatedAt(now);
@@ -337,32 +348,78 @@ public class TwoFactorService {
             log.error("保存双因素生效凭据失败，account={}", account, e);
             throw ApiException.of(ErrorCode.UPDATE_FAILED);
         }
-        return first ? MutationOutcome.APPLIED_FIRST : MutationOutcome.APPLIED_REBIND;
+        return MutationOutcome.APPLIED_FIRST;
     }
 
     /**
-     * 关闭：校验当前生效动态码，成功后才删除凭据；提交并释放账号锁后再撤销其他会话。
+     * 暂停或恢复双因素校验：保留绑定凭据，只切换 enabled。
+     * 两种状态切换都必须验证当前生效动态码；提交并释放账号锁后再撤销其他会话、作废旧挑战。
+     *
+     * @param enabled false 暂停校验；true 用原绑定恢复启用
      */
-    public void disable(String account, String code) {
+    public void toggle(String account, Boolean enabled, String code) {
+        if (enabled == null) throw ApiException.of(ErrorCode.PARAM_MISSING);
         accountLock.runLocked(account, () -> {
             MutationOutcome[] outcome = new MutationOutcome[1];
-            inTransaction(() -> outcome[0] = disableInTransaction(account, code));
+            inTransaction(() -> outcome[0] = toggleInTransaction(account, enabled, code));
             switch (outcome[0]) {
-                case APPLIED_REBIND -> {
+                case APPLIED_STATE_CHANGE -> {
                     afterSecurityChange(account);
-                    log.info("双因素验证已关闭，account={}", account);
+                    log.info("双因素验证已{}，account={}", enabled ? "恢复启用" : "暂停", account);
                 }
                 case INVALID -> {
                     retryIfLocked(account);
                     throw invalid();
                 }
-                case NOT_FOUND -> throw invalid();
-                default -> throw new IllegalStateException("未知双因素关闭结果");
+                case NOT_FOUND -> throw ApiException.of(ErrorCode.TWO_FACTOR_NOT_BOUND);
+                case STATE_INVALID -> throw ApiException.of(ErrorCode.TWO_FACTOR_STATE_INVALID);
+                default -> throw new IllegalStateException("未知双因素启停结果");
             }
         });
     }
 
-    private MutationOutcome disableInTransaction(String account, String code) {
+    private MutationOutcome toggleInTransaction(String account, boolean requestedEnabled, String code) {
+        AccountTwoFactorPO active = activeRepo.getById(account);
+        if (active == null) return MutationOutcome.NOT_FOUND;
+        boolean currentlyEnabled = !Boolean.FALSE.equals(active.getEnabled());
+        if (currentlyEnabled == requestedEnabled) return MutationOutcome.STATE_INVALID;
+        attemptGuard.assertAllowed(account);
+        String secret = keys.decrypt(account, active.getCredentialId(), PURPOSE_ACTIVE,
+                active.getSecretCiphertext(), active.getKeyVersion());
+        long lastUsed = active.getLastUsedStep() == null ? -1L : active.getLastUsedStep();
+        OptionalLong matched = totp.verify(secret, code, lastUsed);
+        if (matched.isEmpty()
+                || !advanceStepAndSetEnabled(account, active.getCredentialId(), matched.getAsLong(), requestedEnabled)) {
+            attemptGuard.recordFailure(account);
+            return MutationOutcome.INVALID;
+        }
+        return MutationOutcome.APPLIED_STATE_CHANGE;
+    }
+
+    /**
+     * 解绑：启用或暂停状态下都必须校验当前生效动态码；成功后才删除凭据，回到未绑定。
+     * 提交并释放账号锁后再撤销其他会话、作废旧挑战。
+     */
+    public void unbind(String account, String code) {
+        accountLock.runLocked(account, () -> {
+            MutationOutcome[] outcome = new MutationOutcome[1];
+            inTransaction(() -> outcome[0] = unbindInTransaction(account, code));
+            switch (outcome[0]) {
+                case APPLIED_UNBIND -> {
+                    afterSecurityChange(account);
+                    log.info("双因素验证已解绑，account={}", account);
+                }
+                case INVALID -> {
+                    retryIfLocked(account);
+                    throw invalid();
+                }
+                case NOT_FOUND -> throw ApiException.of(ErrorCode.TWO_FACTOR_NOT_BOUND);
+                default -> throw new IllegalStateException("未知双因素解绑结果");
+            }
+        });
+    }
+
+    private MutationOutcome unbindInTransaction(String account, String code) {
         AccountTwoFactorPO active = activeRepo.getById(account);
         if (active == null) return MutationOutcome.NOT_FOUND;
         attemptGuard.assertAllowed(account);
@@ -370,22 +427,26 @@ public class TwoFactorService {
                 active.getSecretCiphertext(), active.getKeyVersion());
         long lastUsed = active.getLastUsedStep() == null ? -1L : active.getLastUsedStep();
         OptionalLong matched = totp.verify(secret, code, lastUsed);
-        if (matched.isEmpty() || !advanceStep(account, active.getCredentialId(), matched.getAsLong())) {
+        if (matched.isEmpty()) {
             attemptGuard.recordFailure(account);
             return MutationOutcome.INVALID;
         }
         try {
+            if (!advanceStep(account, active.getCredentialId(), matched.getAsLong())) {
+                attemptGuard.recordFailure(account);
+                return MutationOutcome.INVALID;
+            }
             if (!activeRepo.removeById(account)) throw new IllegalStateException("删除生效凭据未生效");
             pendingRepo.removeById(account);
         } catch (RuntimeException e) {
-            log.error("关闭双因素验证写库失败，account={}", account, e);
+            log.error("解绑双因素验证写库失败，account={}", account, e);
             throw ApiException.of(ErrorCode.UPDATE_FAILED);
         }
-        return MutationOutcome.APPLIED_REBIND;
+        return MutationOutcome.APPLIED_UNBIND;
     }
 
     private enum MutationOutcome {
-        APPLIED_FIRST, APPLIED_REBIND, INVALID, EXPIRED, NOT_FOUND
+        APPLIED_FIRST, APPLIED_STATE_CHANGE, APPLIED_UNBIND, INVALID, EXPIRED, NOT_FOUND, ALREADY_BOUND, STATE_INVALID
     }
 
     /**
@@ -397,7 +458,7 @@ public class TwoFactorService {
             String account, AccountPO accountPO, LoginDevice device, boolean internalProxy,
             String realIp, AccountType accountType, String gameToken) {
         AccountTwoFactorPO active = activeRepo.getById(account);
-        if (active == null) return null;
+        if (active == null || Boolean.FALSE.equals(active.getEnabled())) return null;
         LoginChallengeData data = new LoginChallengeData(account, active.getCredentialId(),
                 passwordFingerprint(accountPO), device, internalProxy, realIp, accountType, gameToken);
         return challenges.issue(data);
@@ -416,7 +477,7 @@ public class TwoFactorService {
 
             AccountPO accountPO = accountCache.get(data.account());
             AccountTwoFactorPO active = activeRepo.getById(data.account());
-            if (accountPO == null || active == null
+            if (accountPO == null || active == null || Boolean.FALSE.equals(active.getEnabled())
                     || !active.getCredentialId().equals(data.credentialId())
                     || !passwordFingerprint(accountPO).equals(data.passwordFingerprint())) {
                 challenges.consume(challengeToken);
@@ -452,23 +513,10 @@ public class TwoFactorService {
     }
 
     /**
-     * 游戏内第二步用来判断挑战是否仍存在（过期/已消费/已换绑返回 false），不暴露令牌或失败细分。
+     * 游戏内第二步用来判断挑战是否仍存在（过期/已消费/凭据失效返回 false），不暴露令牌或失败细分。
      */
     public boolean isLoginChallengeActive(String challengeToken) {
         return challenges.find(challengeToken) != null;
-    }
-
-    private void verifyActiveAndAdvance(String account, AccountTwoFactorPO active, String code, boolean clearFailures) {
-        attemptGuard.assertAllowed(account);
-        String secret = keys.decrypt(account, active.getCredentialId(), PURPOSE_ACTIVE,
-                active.getSecretCiphertext(), active.getKeyVersion());
-        long lastUsed = active.getLastUsedStep() == null ? -1L : active.getLastUsedStep();
-        OptionalLong matched = totp.verify(secret, code, lastUsed);
-        if (matched.isEmpty() || !advanceStep(account, active.getCredentialId(), matched.getAsLong())) {
-            recordFailureOrThrow(account);
-            throw invalid();
-        }
-        if (clearFailures) attemptGuard.recordSuccess(account);
     }
 
     private boolean advanceStep(String account, String credentialId, long step) {
@@ -482,9 +530,19 @@ public class TwoFactorService {
         return activeRepo.update(update);
     }
 
-    private void recordFailureOrThrow(String account) {
-        attemptGuard.recordFailure(account);
-        retryIfLocked(account);
+    /**
+     * 原子消费 TOTP 时间步并切换启停标志：同码重放、旧凭据并发写或状态已被并发修改时条件更新返回 false。
+     */
+    private boolean advanceStepAndSetEnabled(String account, String credentialId, long step, boolean enabled) {
+        LambdaUpdateWrapper<AccountTwoFactorPO> update = new LambdaUpdateWrapper<AccountTwoFactorPO>()
+                .set(AccountTwoFactorPO::getLastUsedStep, step)
+                .set(AccountTwoFactorPO::getEnabled, enabled)
+                .set(AccountTwoFactorPO::getUpdatedAt, clock.millis())
+                .eq(AccountTwoFactorPO::getAccount, account)
+                .eq(AccountTwoFactorPO::getCredentialId, credentialId)
+                .and(w -> w.isNull(AccountTwoFactorPO::getLastUsedStep)
+                        .or().lt(AccountTwoFactorPO::getLastUsedStep, step));
+        return activeRepo.update(update);
     }
 
     private void retryIfLocked(String account) {

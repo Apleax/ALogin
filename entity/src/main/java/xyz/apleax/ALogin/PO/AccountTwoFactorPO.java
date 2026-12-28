@@ -10,7 +10,10 @@ import lombok.NoArgsConstructor;
 import xyz.apleax.ALogin.TypeHandler.BytesTypeHandler;
 
 /**
- * 已生效的双因素验证凭据（每账号至多一行；有行即表示密码登录必须通过 TOTP）。
+ * 双因素验证绑定凭据（每账号至多一行，始终保留密文与凭据代次；有行表示已绑定）。
+ * <p>
+ * {@link #enabled} 为 {@code true}（或缺省未赋值，库内默认取 true）时 TOTP 强制校验生效（密码登录必须通过 TOTP）；
+ * 仅明确为 {@code false} 时暂停校验，仅保留绑定凭据，密码登录不强制 TOTP。解绑才会删除该行。
  *
  * @author Apleax
  */
@@ -22,7 +25,7 @@ public class AccountTwoFactorPO {
     @TableId(value = "account", type = IdType.INPUT)
     private String account;
     /**
-     * 凭据代次：每次换绑重新生成；待登录挑战只对签发时的那一份有效。
+     * 凭据代次：每次解绑后重新绑定生成新值；待登录挑战只对签发时的那一份有效。
      */
     private String credentialId;
     /**
@@ -37,4 +40,9 @@ public class AccountTwoFactorPO {
     private Long lastUsedStep;
     private Long createdAt;
     private Long updatedAt;
+    /**
+     * 是否启用 TOTP 强制校验（库内 NOT NULL DEFAULT 1/TRUE）：仅明确 {@code false} 为暂停（PAUSED），
+     * 其余（{@code true} 或未赋值的默认情况）有行即按启用处理。
+     */
+    private Boolean enabled;
 }

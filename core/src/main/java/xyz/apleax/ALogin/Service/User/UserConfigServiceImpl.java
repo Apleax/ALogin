@@ -10,6 +10,7 @@ import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Managed;
 import org.noear.solon.data.annotation.Ds;
 import xyz.apleax.ALogin.Enum.BindType;
+import xyz.apleax.ALogin.Enum.TwoFactorStatus;
 import xyz.apleax.ALogin.Error.ApiException;
 import xyz.apleax.ALogin.Error.ErrorCode;
 import xyz.apleax.ALogin.PO.UserConfigPO;
@@ -55,9 +56,11 @@ public class UserConfigServiceImpl {
      */
     public UserConfigVO getConfig(String account) {
         UserConfigPO cfg = userConfigCache.get(account);
+        TwoFactorStatus status = twoFactorService == null ? TwoFactorStatus.DISABLED : twoFactorService.status(account);
         return new UserConfigVO(!Boolean.FALSE.equals(cfg.getAutoLoginJava()),
                 !Boolean.FALSE.equals(cfg.getAutoLoginBedrock()),
-                twoFactorService != null && twoFactorService.isEnabled(account));
+                status == TwoFactorStatus.ENABLED,
+                status);
     }
 
     /**

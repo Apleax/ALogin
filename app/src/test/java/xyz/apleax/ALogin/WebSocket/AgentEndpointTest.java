@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * UNV-06：/ws/agent 文本帧大小上限（{@link AgentEndpoint#onMessage} 应用层拦截，
- * 超限/空帧关闭连接；smart-http 无帧大小配置项，仅应用层防御）。
+ * 超限/空帧关闭连接；沿用历史应用层防御，不依赖具体 HTTP Server 的帧大小配置）。
  */
 class AgentEndpointTest {
 

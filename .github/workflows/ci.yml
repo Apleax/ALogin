@@ -23,16 +23,6 @@ jobs:
           java-version: '25'
           cache: maven
 
-      # 先校验并安装入库的 smart-http-common 本地补丁到 CI 默认本地仓库（~/.m2/repository），
-      # 否则 app 模块无法解析 org.noear:smart-http-common:2.5.22-alogin.1。
-      - name: Install verified local smart-http-common patch
-        working-directory: libs/smart-http-common-patch/prebuilt
-        run: |
-          grep -E '  smart-http-common-2\.5\.22-alogin\.1\.(jar|pom)$' SHA256SUMS | sha256sum -c -
-          dest="${HOME}/.m2/repository/org/noear/smart-http-common/2.5.22-alogin.1"
-          mkdir -p "$dest"
-          cp smart-http-common-2.5.22-alogin.1.jar smart-http-common-2.5.22-alogin.1.pom "$dest/"
-
       # geyser-extension 与 viaproxy-plugin 依赖外部快照仓库/本地安装的 jar，在 CI 中不可构建，故不纳入
       - name: Build and test
         run: mvn -B -pl entity,core,server,app -am clean test
