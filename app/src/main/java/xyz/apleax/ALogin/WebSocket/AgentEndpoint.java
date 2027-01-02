@@ -15,7 +15,6 @@ import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +42,6 @@ public class AgentEndpoint extends SimpleWebSocketListener {
      */
     static final int MAX_FRAME_CHARS = 65536;
 
-    private final Map<String, WebSocket> sessions = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread thread = new Thread(runnable, "ALoginAgentAssign");
         thread.setDaemon(true);
@@ -52,6 +50,8 @@ public class AgentEndpoint extends SimpleWebSocketListener {
 
     @Inject
     ServerRegistry serverRegistry;
+    @Inject
+    AgentChannel agentChannel;
 
     @Override
     public void onMessage(WebSocket socket, String text) {
@@ -69,7 +69,7 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             case "metrics" -> {
                 String serverId = socket.name();
                 // 仅有当前持有该 serverId 的连接上报的指标有效
-                if (serverId != null && sessions.get(serverId) == socket)
+                if (agentChannel.isCurrent(serverId, socket))
                     serverRegistry.applyMetrics(serverId, data);
             }
             default -> log.debug("忽略未知帧类型: {}", frame.get("type"));
@@ -91,8 +91,8 @@ public class AgentEndpoint extends SimpleWebSocketListener {
     public void onClose(WebSocket socket) {
         String serverId = socket.name();
         if (serverId == null) return;
-        sessions.remove(serverId, socket);
-        if (!sessions.containsKey(serverId)) serverRegistry.markOffline(serverId);
+        agentChannel.remove(serverId, socket);
+        if (!agentChannel.contains(serverId)) serverRegistry.markOffline(serverId);
         log.info("服务器代理已断开，serverId={}", serverId);
     }
 
@@ -109,10 +109,10 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             socket.close(1008, "unauthorized");
             return;
         }
-        WebSocket previous = sessions.get(serverId);
+        WebSocket previous = agentChannel.get(serverId);
         // 同一 serverId 的活跃连接优先：旧连接保持，新连接改发新 id
         if (previous != null && previous != socket && previous.isValid()) {
-            String assigned = AgentIds.newServerId(sessions::containsKey);
+            String assigned = AgentIds.newServerId(agentChannel::contains);
             assign(socket, assigned);
             log.info("serverId 已被占用，下发新 id，serverId={}, assigned={}, remote={}",
                     serverId, assigned, socket.remoteAddress());
@@ -120,7 +120,7 @@ public class AgentEndpoint extends SimpleWebSocketListener {
             return;
         }
         socket.nameAs(serverId);
-        sessions.put(serverId, socket);
+        agentChannel.put(serverId, socket);
         serverRegistry.markOnline(serverId, data);
         log.info("服务器代理已接入，serverId={}, platform={}, remote={}",
                 serverId, data.get("platform"), socket.remoteAddress());

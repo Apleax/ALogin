@@ -4,6 +4,7 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import org.slf4j.Logger;
 import xyz.apleax.agent.Platform;
+import xyz.apleax.agent.SkinRefresh;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -57,6 +58,22 @@ public final class VelocityPlatform implements Platform {
     @Override
     public void schedule(Runnable task, long periodMillis) {
         proxy.getScheduler().buildTask(plugin, task).repeat(periodMillis, TimeUnit.MILLISECONDS).schedule();
+    }
+
+    @Override
+    public void refreshSkin(SkinRefresh refresh) {
+        try {
+            proxy.getScheduler()
+                    .buildTask(plugin, () -> VelocitySkinRefresher.refresh(proxy, refresh, this::logRefreshError))
+                    .schedule();
+        } catch (RuntimeException e) {
+            logRefreshError(e);
+        }
+    }
+
+    private void logRefreshError(RuntimeException e) {
+        // 只记录异常类型，不记录消息/堆栈，避免带出纹理值或签名
+        logger.warn("皮肤刷新异常: {}", e.getClass().getName());
     }
 
     @Override

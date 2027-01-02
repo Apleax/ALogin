@@ -16,6 +16,7 @@ import xyz.apleax.ALogin.PO.SkinLibraryPO;
 import xyz.apleax.ALogin.PO.SkinPO;
 import xyz.apleax.ALogin.SQL.Service.ISkinLibraryService;
 import xyz.apleax.ALogin.SQL.Service.ISkinService;
+import xyz.apleax.ALogin.Service.Agent.SkinRefreshScheduler;
 import xyz.apleax.ALogin.Util.AvatarCacheKeys;
 import xyz.apleax.ALogin.Util.AvatarRenderer;
 import xyz.apleax.ALogin.VO.SkinDownloadVO;
@@ -51,6 +52,7 @@ public class SkinLibraryServiceImpl {
     private final AvatarServiceImpl avatarService;
     private final AvatarDefaultProvider defaultProvider;
     private final SkinPropertiesService skinPropertiesService;
+    private final SkinRefreshScheduler skinRefreshScheduler;
     private final LoadingCache<@NotNull String, AccountPO> accountCache;
     private final Cache<@NotNull String, byte[]> renderCache;
     /**
@@ -64,6 +66,7 @@ public class SkinLibraryServiceImpl {
                                   @Inject AvatarServiceImpl avatarService,
                                   @Inject AvatarDefaultProvider defaultProvider,
                                   @Inject SkinPropertiesService skinPropertiesService,
+                                  @Inject SkinRefreshScheduler skinRefreshScheduler,
                                   @Inject("AccountCache") LoadingCache<@NotNull String, AccountPO> accountCache,
                                   @Inject("AvatarRenderCache") Cache<@NotNull String, byte[]> renderCache) {
         this.skinLibraryService = skinLibraryService;
@@ -72,6 +75,7 @@ public class SkinLibraryServiceImpl {
         this.avatarService = avatarService;
         this.defaultProvider = defaultProvider;
         this.skinPropertiesService = skinPropertiesService;
+        this.skinRefreshScheduler = skinRefreshScheduler;
         this.accountCache = accountCache;
         this.renderCache = renderCache;
     }
@@ -107,14 +111,21 @@ public class SkinLibraryServiceImpl {
         ReentrantLock lock = lockFor(account);
         lock.lock();
         try {
-            SkinLibraryPO item = requireOwned(account, id);
+            // 先只取标识字段判断是否已在用，避免重复请求把原图/头像两张 BLOB 拉回来
+            SkinLibraryPO selected = requireOwnedHeader(account, id);
             AccountPO accountPO = accountCache.get(account);
             if (accountPO == null || accountPO.getMcUuid() == null)
                 throw ApiException.of(ErrorCode.ACCOUNT_NOT_FOUND);
-            skinPersistenceService.writeSkin(accountPO.getMcUuid(), item.getSkinUuid(),
+            UUID mcUuid = accountPO.getMcUuid();
+            UUID activeSkinUuid = activeSkinUuid(account);
+            if (activeSkinUuid != null && activeSkinUuid.equals(selected.getSkinUuid())) return true;
+
+            SkinLibraryPO item = requireOwned(account, id);
+            skinPersistenceService.writeSkin(mcUuid, item.getSkinUuid(),
                     item.getSkinImg(), item.getAvatar(), item.getProperties());
-            skinPropertiesService.invalidate(accountPO.getMcUuid());
-            avatarService.invalidate(accountPO.getMcUuid());
+            skinPropertiesService.invalidate(mcUuid);
+            avatarService.invalidate(mcUuid);
+            skinRefreshScheduler.schedule(mcUuid);
             return true;
         } finally {
             lock.unlock();
@@ -216,6 +227,19 @@ public class SkinLibraryServiceImpl {
     private SkinLibraryPO requireOwned(String account, Long id) {
         if (id == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
         SkinLibraryPO item = skinLibraryService.getOne(new LambdaQueryWrapper<SkinLibraryPO>()
+                .eq(SkinLibraryPO::getId, id)
+                .eq(SkinLibraryPO::getAccount, account));
+        if (item == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        return item;
+    }
+
+    /**
+     * 取属于该账号的衣柜条目标识；只查 id 与 skin_uuid 用于判断是否已在用
+     */
+    private SkinLibraryPO requireOwnedHeader(String account, Long id) {
+        if (id == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);
+        SkinLibraryPO item = skinLibraryService.getOne(new LambdaQueryWrapper<SkinLibraryPO>()
+                .select(SkinLibraryPO::getId, SkinLibraryPO::getSkinUuid)
                 .eq(SkinLibraryPO::getId, id)
                 .eq(SkinLibraryPO::getAccount, account));
         if (item == null) throw ApiException.of(ErrorCode.SKIN_LIBRARY_NOT_FOUND);

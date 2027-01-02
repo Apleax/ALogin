@@ -21,7 +21,7 @@ public final class ServerAgent {
         this.config = config;
         this.configFile = configFile;
         this.hello = hello();
-        this.client = new AgentClient(config.backend(), hello, platform::log, this::applyAssigned);
+        this.client = new AgentClient(config.backend(), hello, platform::log, this::applyAssigned, platform::refreshSkin);
     }
 
     public void start() {
