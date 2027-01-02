@@ -39,21 +39,23 @@ public final class AgentClient {
     private final Map<String, Object> hello;
     private final Consumer<String> log;
     private final Consumer<String> onAssigned;
+    private final Consumer<SkinRefresh> onSkinRefresh;
     private final HttpClient httpClient;
     private final ScheduledExecutorService scheduler;
     private final AtomicBoolean connecting = new AtomicBoolean();
     private final AtomicBoolean waitingReconnect = new AtomicBoolean();
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final AtomicInteger assignedCount = new AtomicInteger();
-    private final StringBuilder textBuffer = new StringBuilder();
     private volatile WebSocket socket;
     private volatile long backoffMillis = 1_000L;
 
-    public AgentClient(String backend, Map<String, Object> hello, Consumer<String> log, Consumer<String> onAssigned) {
+    public AgentClient(String backend, Map<String, Object> hello, Consumer<String> log, Consumer<String> onAssigned,
+                       Consumer<SkinRefresh> onSkinRefresh) {
         this.uri = URI.create(backend);
         this.hello = hello;
         this.log = log;
         this.onAssigned = onAssigned;
+        this.onSkinRefresh = onSkinRefresh;
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "ALoginAgent");
@@ -124,20 +126,43 @@ public final class AgentClient {
     }
 
     /**
-     * 解析后端帧：目前只处理 assign（重新分配 serverId）
+     * 解析后端帧：assign（重新分配 serverId）与 skin-refresh（皮肤刷新），其余类型忽略
      */
-    private void handleText(String text) {
+    void handleText(String text) {
+        if (text.length() > SkinRefresh.MAX_FRAME_LENGTH) {
+            log.accept("忽略超长后端帧");
+            return;
+        }
         Map<String, Object> frame;
         try {
             frame = GSON.fromJson(text, FRAME_TYPE);
         } catch (RuntimeException e) {
-            log.accept("无法解析后端帧: " + e.getMessage());
+            // 只记录异常类型：解析失败的帧可能带有纹理值，异常消息不保证不含帧内容
+            log.accept("无法解析后端帧: " + e.getClass().getSimpleName());
             return;
         }
-        if (frame == null || !"assign".equals(String.valueOf(frame.get("type")))) return;
+        if (frame == null) return;
+        Object type = frame.get("type");
+        if (SkinRefresh.FRAME_TYPE.equals(type)) {
+            SkinRefresh refresh = SkinRefresh.fromData(frame.get("data"));
+            if (refresh != null) handleSkinRefresh(refresh);
+            return;
+        }
+        if (!"assign".equals(String.valueOf(type))) return;
         if (!(frame.get("data") instanceof Map<?, ?> data)) return;
         Object serverId = data.get("serverId");
         if (serverId != null) handleAssign(String.valueOf(serverId));
+    }
+
+    /**
+     * 交给平台切回自己的线程执行；回调异常只记类型，不回执也不影响后续 assign
+     */
+    private void handleSkinRefresh(SkinRefresh refresh) {
+        try {
+            onSkinRefresh.accept(refresh);
+        } catch (RuntimeException e) {
+            log.accept("处理皮肤刷新失败: " + e.getClass().getSimpleName());
+        }
     }
 
     /**
@@ -171,11 +196,13 @@ public final class AgentClient {
     }
 
     private final class Handler implements WebSocket.Listener {
+        private final StringBuilder textBuffer = new StringBuilder();
+        private boolean discardingOversized;
+
         @Override
         public void onOpen(WebSocket webSocket) {
             socket = webSocket;
             backoffMillis = 1_000L;
-            textBuffer.setLength(0);
             log.accept("已连接后端: " + uri);
             send("hello", hello);
             webSocket.request(1);
@@ -183,11 +210,19 @@ public final class AgentClient {
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-            textBuffer.append(data);
-            if (last) {
-                String text = textBuffer.toString();
+            if (discardingOversized) {
+                if (last) discardingOversized = false;
+            } else if (textBuffer.length() + data.length() > SkinRefresh.MAX_FRAME_LENGTH) {
                 textBuffer.setLength(0);
-                handleText(text);
+                discardingOversized = !last;
+                log.accept("忽略超长后端帧");
+            } else {
+                textBuffer.append(data);
+                if (last) {
+                    String text = textBuffer.toString();
+                    textBuffer.setLength(0);
+                    handleText(text);
+                }
             }
             webSocket.request(1);
             return null;
